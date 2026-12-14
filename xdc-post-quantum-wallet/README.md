@@ -101,6 +101,26 @@ python apothem_run.py report      # writes results.md with addresses, gas and tr
 
 Open any transaction on [testnet.xdcscan.com](https://testnet.xdcscan.com/).
 
+## Verify a deployment you did not perform
+
+`MLDSA65Adapter` hashes the raw 1,952-byte public key into `pkHash`, but the
+verifier it calls uses a 40,320-byte expansion of a key held in two SSTORE2
+blobs. Nothing on chain binds the two, so an adapter can advertise one key and
+verify against another. Checking the binding on chain would mean redoing the
+whole expansion, which is far too expensive, so it has to be checked here.
+
+```bash
+python verify_deployment.py <rpc> <adapter address> <raw public key hex>
+```
+
+It re-derives the expansion with `expand65.py` and compares it byte for byte
+with what the pointers really hold. Exit status is 0 only if the adapter is
+genuinely bound to that key. Run it before trusting any deployment, including
+one from `apothem_run.py deploy` on a machine that is not yours.
+
+Checking `pkHash` alone is not enough: a mis-bound adapter passes that check
+and is caught only by the expansion comparison.
+
 ## Options
 
 | Option | Default |
