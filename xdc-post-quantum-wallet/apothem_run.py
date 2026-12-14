@@ -110,8 +110,9 @@ def cmd_deploy(c):
     w3 = c.w3; relayer, owner_sk, pq = c.keys()
     cid = w3.eth.chain_id; gl = w3.eth.get_block('latest').gasLimit
     print(f'chain id {cid}, block gas limit {gl}, relayer balance {w3.from_wei(w3.eth.get_balance(relayer.address), "ether")} XDC')
-    if not c.a.local and cid != 51:
-        sys.exit('not Apothem (chain id 51)')
+    expect = int(c.a.expect_chain)
+    if not c.a.local and expect and cid != expect:
+        sys.exit(f'chain id {cid} is not the expected chain {expect} (use --expect-chain)')
     if gl < 10_000_000:
         sys.exit('block gas limit too low for the 8.7M-gas key registration')
     # 1. Keccak-f[1600] helper, pinned by code hash
@@ -247,6 +248,7 @@ if __name__ == '__main__':
     ap.add_argument('--deposit', default='2', help='test XDC to deposit')
     ap.add_argument('--amount', default='0.1', help='test XDC per withdrawal')
     ap.add_argument('--local', action='store_true', help='dry run on an in-process EVM')
+    ap.add_argument('--expect-chain', default='51', help='chain id to require (0 = any)')
     a = ap.parse_args()
     c = Ctx(a)
     if a.command == 'all':  # one process: needed for --local, where the EVM lives in memory
