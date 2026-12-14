@@ -121,6 +121,30 @@ one from `apothem_run.py deploy` on a machine that is not yours.
 Checking `pkHash` alone is not enough: a mis-bound adapter passes that check
 and is caught only by the expansion comparison.
 
+## Verify the Keccak helper blob
+
+`f1600_helper_runtime.hex` is a raw EVM runtime blob that the verifier calls for
+every hash and pins by codehash. Nothing else in the repo checks that it is what
+its name says.
+
+```bash
+python verify_helper.py
+```
+
+Three checks, exit status 0 only if all pass:
+
+1. `keccak256(runtime)` equals `_meta.F1600_helper_codehash` in `artifacts.json`.
+2. No state, external-call, logging or environment opcodes at any reachable
+   instruction boundary, so its result cannot depend on anything but its input
+   and it cannot write, call out or self-destruct. Only one `JUMPDEST` byte sits
+   inside PUSH data, and the EVM forbids jumping there, so the linear decode is
+   the only possible instruction stream.
+3. It is run in a local EVM and compared against a from-spec Keccak-f[1600] and
+   against `hashlib.shake_256`. Exactly 800 bytes of calldata selects the raw
+   permutation (25 lanes, one 64-bit lane right-aligned per 32-byte word); any
+   other length is the SHAKE256 sponge. The sponge cases straddle the 136-byte
+   rate boundary and include the ML-DSA-65 key and signature sizes.
+
 ## Options
 
 | Option | Default |
