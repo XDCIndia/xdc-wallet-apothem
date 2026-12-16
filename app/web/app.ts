@@ -54,13 +54,15 @@ function store(): void {
   } catch { say("This browser will not store keys. Download a backup before you close the page.", true); }
 }
 function parseSaved(text: string): Saved {
-  const s = JSON.parse(text) as Saved;
+  const notOurs = "That file is not a backup of this wallet.";
+  let s: Saved;
+  try { s = JSON.parse(text) as Saved; } catch { throw new Error(notOurs); }
   const hex = (v: unknown, n: number): boolean => typeof v === "string" && new RegExp(`^0x[0-9a-f]{${n * 2}}$`, "i").test(v);
   if (s && typeof s === "object") s.kind ??= "v3"; // backups made before there were two kinds
   const ok = s && typeof s.chainId === "number" && (s.kind === "v3" || s.kind === "compact") && hex(s.ecdsa, 32) && hex(s.fees, 32) && Array.isArray(s.pq) && s.pq.length > 0
     && s.pq.every((k) => Object.hasOwn(SCHEMES, k.scheme) && hex(k.seed, SCHEMES[k.scheme].seedBytes) && isAddress(k.verifier))
     && (s.account === undefined || isAddress(s.account));
-  if (!ok) throw new Error("That file is not a backup of this wallet.");
+  if (!ok) throw new Error(notOurs);
   return s;
 }
 
@@ -69,6 +71,7 @@ const scene = new ChainScene($("gl"), $("gates"));
 function say(text: string, bad = false): void {
   $("status").textContent = text;
   $("status").classList.toggle("bad", bad);
+  if (bad || busy) $("status").scrollIntoView({ block: "nearest" }); // on a phone the message can be below the screen
 }
 function log(r: Row): void {
   rows = [r, ...rows].slice(0, 20);
@@ -197,7 +200,7 @@ async function pay(to: Address, value: bigint, stolen?: number): Promise<void> {
     await ensureFees(s, gasFor(s));
     const w = await walletOf(s), p = { to, value, deadline: BigInt(Math.floor(Date.now() / 1000) + (attack ? 120 : 600)) };
     const digest = w.digest(account, await w.sequence(rpc, account), p);
-    say(attack ? "The attacker signs with the broken keys and guesses the rest" : "Signing with every key");
+    say(attack ? "Pretending those keys are broken: signing with them and guessing the rest" : "Signing with every key");
     const ec = await ecdsa(s.ecdsa, digest);
     flight.signed(0);
     let pq: Hex[];
@@ -230,7 +233,8 @@ async function pay(to: Address, value: bigint, stolen?: number): Promise<void> {
 // ------------------------------------------------------------- live blocks
 interface RawBlock { number: Hex; hash: Hex; miner: Address; gasUsed: Hex; timestamp: Hex; extraData: Hex; transactions: unknown[] }
 let seen = 0, total = 0;
-const times: number[] = [];
+const times = new Map<number, number>(); // block number to its time, the last 23
+const certs = new Map<number, Cert>(); // certificates by the block they are for, which may arrive later than they do
 const tag = (n: number): Hex => `0x${n.toString(16)}`;
 /** What a validator's vote is made of, by its size in bytes. */
 const VOTES: Record<number, string> = {
@@ -250,23 +254,32 @@ async function fetchBlock(n: number): Promise<{ info: BlockInfo; of?: number; ce
     return { info, of: Number(qc[0][2]), cert: { signed: votes.length, total, type: VOTES[size(votes[0]!)] ?? "", bytes: size(b.extraData) } };
   } catch { return { info }; } // an older or unknown header format: show the block without votes
 }
+function place(g: { info: BlockInfo; of?: number; cert?: Cert }): void {
+  scene.add(g.info);
+  const own = certs.get(g.info.number);
+  if (own) scene.certify(g.info.number, own);
+  if (g.cert && g.of) { certs.set(g.of, g.cert); scene.certify(g.of, g.cert); }
+  times.set(g.info.number, g.info.time);
+  const keep = [...times.keys()].sort((a, b) => a - b).slice(-23), first = keep[0]!, end = keep.at(-1)!;
+  for (const n of times.keys()) if (n < first) times.delete(n);
+  for (const n of certs.keys()) if (n < end - 40) certs.delete(n); // not `first`: older blocks may still be on their way
+  $("pace").textContent = end > first ? `Latest block. A new one every ${((times.get(end)! - times.get(first)!) / (end - first)).toFixed(1)} s` : "Latest block";
+}
 async function follow(): Promise<void> {
   try {
     const tip = Number(await rpc.call<Hex>("eth_blockNumber"));
     if (tip > seen) {
-      const from = Math.max(seen + 1, tip - 22);
+      // At first only the newest block: one lost request for an older one must not hold up the page.
+      const start = seen === 0, from = start ? tip : Math.max(seen + 1, tip - 22);
       const got = await Promise.all(Array.from({ length: tip - from + 1 }, (_, i) => fetchBlock(from + i)));
-      for (const g of got) scene.add(g.info);
-      for (const g of got) if (g.cert && g.of) scene.certify(g.of, g.cert);
+      got.forEach(place);
       seen = tip;
-      times.push(...got.map((g) => g.info.time));
-      times.splice(0, times.length - 23);
       $("height").textContent = num(tip);
-      $("pace").textContent = times.length > 1 ? `Latest block. A new one every ${((times.at(-1)! - times[0]!) / (times.length - 1)).toFixed(1)} s` : "Latest block";
+      if (start) for (let n = tip - 1; n > Math.max(0, tip - 23); n--) void fetchBlock(n).then(place, () => undefined);
       const type = got.findLast((g) => g.cert?.type)?.cert?.type;
       $("net").textContent = type ? `Live. Validators vote with ${type}.` : "Live";
       void refresh().catch(() => undefined);
-    } else if (Date.now() / 1000 - (times.at(-1) ?? 0) > 20) $("pace").textContent = "Latest block. The chain has paused.";
+    } else if (Date.now() / 1000 - (times.get(seen) ?? 0) > 20) $("pace").textContent = "Latest block. The chain has paused.";
   } catch { $("net").textContent = "Lost the connection to the chain. Retrying."; }
   setTimeout(() => void follow(), document.hidden ? 4000 : 700);
 }
@@ -313,8 +326,8 @@ addEventListener("hashchange", () => location.reload());
 $("send").onsubmit = (e) => {
   e.preventDefault();
   void guarded(async () => {
-    const to = $<HTMLInputElement>("to").value.trim(), text = $<HTMLInputElement>("amount").value.trim();
-    if (!isAddress(to)) throw new Error("Enter a full 0x address. If you typed it by hand, check it for a mistake.");
+    const to = $<HTMLInputElement>("to").value.trim().replace(/^xdc/i, "0x"), text = $<HTMLInputElement>("amount").value.trim();
+    if (!isAddress(to)) throw new Error("Enter a full address that starts with 0x or xdc. If you typed it by hand, check it for a mistake.");
     if (!/^\d+(\.\d{1,18})?$/.test(text) || parseEther(text) === 0n) throw new Error("Enter an amount above zero, such as 1.5.");
     await refresh();
     if (parseEther(text) > balance) throw new Error(`The wallet holds ${formatEther(balance)} XDC, which is less than that.`);
@@ -364,7 +377,8 @@ $<HTMLInputElement>("file").onchange = (e) => {
 async function start(): Promise<void> {
   await document.fonts.load('700 40px "Hanken Grotesk Variable"').catch(() => undefined);
   const all = (await (await fetch("/api/config")).json()) as ChainState[];
-  chain = all.find((c) => c.chainId === Number(location.hash.slice(1))) ?? all.find((c) => c.chainId === 20220) ?? all[0]!;
+  const wanted = location.hash.slice(1);
+  chain = all.find((c) => c.chainId === Number(wanted)) ?? all.find((c) => c.chainId === 20220) ?? all[0]!;
   chainId = chain.chainId;
   rpc = new Rpc(`/rpc/${chainId}`);
   const offline = (c: ChainState): boolean => c.reason.includes("no public RPC");
@@ -391,8 +405,10 @@ async function start(): Promise<void> {
   }
   render();
   if (offline(chain)) { say(chain.reason, true); return; }
-  // Not every chain offers this method. Without it the page shows how many signed, not out of how many.
-  total = await rpc.call<{ masternodes?: unknown[] } | null>("XDPoS_getV2BlockByNumber", ["latest"]).then((v) => v?.masternodes?.length ?? 0, () => 0);
+  if (wanted && Number(wanted) !== chainId) say(`This app does not know chain ${wanted.slice(0, 20)}. It shows chain ${chainId} instead.`, true);
+  // Not every chain offers this method, and some take a minute to say so. The page does not wait for it:
+  // without it, it shows how many signed, not out of how many.
+  void rpc.call<{ masternodes?: unknown[] } | null>("XDPoS_getV2BlockByNumber", ["latest"]).then((v) => { total = v?.masternodes?.length ?? 0; }, () => undefined);
   void follow();
   if (saved?.account && (await rpc.call<Hex>("eth_getCode", [saved.account, "latest"])) === "0x") say("Your saved wallet is not on this chain. The test chain was probably restarted.", true);
   await refresh();
