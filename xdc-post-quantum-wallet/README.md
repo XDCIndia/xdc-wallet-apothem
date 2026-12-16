@@ -169,3 +169,19 @@ Share your `results.md` and the wallet address with the community so others can 
 ## Licence
 
 Third-party bytecode included in `artifacts.json` is listed in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+
+## The stored ML-DSA-65 key format
+
+The verifier does not read the raw 1,952-byte FIPS 204 key. It needs an expansion of it, and the form matters:
+
+| Part | Form |
+|---|---|
+| Verifier | ZKNoxHQ/ETHDILITHIUM, branch `mldsa-65`, commit `a27e119874619b397a0135df9deb34b418aa63d7` |
+| `A` | NTT form, as FIPS 204 ExpandA gives it |
+| `t1` | **NTT(t1 * 2^13)**, not `t1` itself |
+| `tr` | SHAKE256(raw key), 64 bytes, in both halves |
+| Packing | 8 coefficients of 32 bits per word, two halves of 20,160 bytes |
+
+`expand65.py` makes this form. Other ZKNOX versions use other forms, so check this table before changing the verifier. With a wrong form, every correct signature is rejected. `apothem_run.py deploy` now runs `verify_deployment.py` before it funds anything, and HybridAccountV3 refuses such a key at setup (`test_adapter_v3.py`).
+
+`artifacts.json` holds the compiled `HybridAccount`. After a change to `HybridAccount.sol`, run `python build_artifacts.py`.

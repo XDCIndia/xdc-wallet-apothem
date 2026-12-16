@@ -22,6 +22,7 @@ from coincurve import PrivateKey as CCKey, PublicKey as CCPub
 from cryptography.hazmat.primitives.asymmetric import ec, mldsa
 from wallet import Payment, sign
 from expand65 import blob
+from verify_deployment import check
 
 HERE = Path(__file__).resolve().parent
 ART = json.load(open(HERE / 'artifacts.json'))
@@ -139,6 +140,10 @@ def cmd_deploy(c):
         sys.exit('verifier accepts a signature over a different message; stop')
     p0, p1 = Web3.to_checksum_address(ptr[:20]), Web3.to_checksum_address(ptr[20:40])
     adapter = c.deploy(relayer, 'MLDSA65Adapter', zk.address, raw, p0, p1)
+    # 4. Nothing on chain ties the stored key to the advertised one, so compare them here
+    problems = check(w3, adapter.address, raw)
+    if problems:
+        sys.exit('adapter check failed, nothing was funded: ' + '; '.join(problems))
     pub = CCKey(owner_sk.private_numbers().private_value.to_bytes(32, 'big')).public_key.format(False)
     owner = Web3.to_checksum_address(kec(pub[1:])[-20:])
     wallet = c.deploy(relayer, 'HybridAccount', owner, adapter.address, raw)

@@ -3,3 +3,4 @@ web3==8.0.0
 coincurve==21.0.0
 pycryptodome==3.24.1
 eth-tester[py-evm]
+py-solc-x
