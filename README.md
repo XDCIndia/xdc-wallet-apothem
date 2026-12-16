@@ -74,7 +74,7 @@ deserves its own decision rather than arriving as a side effect.
 
 ## HybridAccountV3: more than one post-quantum scheme
 
-`HybridAccountV3.sol` needs ECDSA **and** 1 to 4 post-quantum signatures, each from its own scheme. All of them must be valid; there is no "any one of" mode. The set can be changed later with all current signatures, a proof from the new keys and a delay. Unaudited, testnet only, no recovery path.
+`HybridAccountV3.sol` needs ECDSA **and** 1 to 4 post-quantum signatures, each from its own scheme. All of them must be valid; there is no "any one of" mode. The set can be changed later with all current signatures, a proof from the new keys and a delay. Unaudited, testnet only. Recovery is optional, see below.
 
 Each scheme sits behind a small verifier contract, so the wallet does not depend on what the chain itself signs blocks or transactions with:
 
@@ -95,6 +95,24 @@ Gas for one payment on devnet 20210, 2026-12-15 (calldata costs 68 gas per non-z
 Tests: `python test_hybrid_v3.py` (local, real signatures, emulated precompiles), `python live_v3.py RPC KEYS.json` (real chain).
 
 The gas figures above are from before the ERC-4337 functions were added. The payment path did not change.
+
+### Recovery (optional, off by default)
+
+Without it, one lost key or one broken verifier locks the funds for good. `setRecovery` stores a second, separate set of keys:
+
+1. The recovery set proposes new keys. It must give its own ECDSA **and** post-quantum signatures.
+2. A wait starts, at least 7 days. The wallet works as usual, and the current keys can stop it with `cancelRecovery`.
+3. After the wait, anyone can call `applyRecovery`. The new keys take over.
+
+- **Use another scheme and verifier contract** for the recovery set, for example ML-DSA-44 beside ML-DSA-65. If both sets use one verifier and it breaks, both are locked out.
+- **Watch for `RecoveryProposed`.** If the recovery keys are stolen and nobody reacts during the wait, the thief gets the wallet.
+- Any completed key change drops a waiting recovery.
+
+### HybridAccount (v1)
+
+Issues #2, #3 and #7 are fixed in `HybridAccount.sol`: at most 1,024 bytes of the recipient's answer are copied, a recipient cannot start the next signed payment from inside its own, and `cancel` skips a payment that always fails. Wallets that are already deployed do not change. New wallets should use V3.
+
+Tests: `test_hybrid_v1.py`, `test_v3_recovery.py`, `test_adapter_v3.py`.
 
 ### Features taken from a peer wallet
 
