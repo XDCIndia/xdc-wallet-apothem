@@ -32,7 +32,7 @@ pragma solidity ^0.8.30;
 ///     PQAgentAccount). One authorisation, several calls, all or nothing.
 ///
 ///  6. PRECOMPILE FIRST, VERIFIER FALLBACK (nirholas/pq-agent-wallets, for
-///     BEP-736's 0x71). Chains with a native ML-DSA precompile verify for a few
+///     BEP-736's 0x71; the input order here is XDC's, not BNB's). Chains with a native ML-DSA precompile verify for a few
 ///     thousand gas instead of ~2M in Solidity. The precompile's verdict is final
 ///     when it answers at all; the Solidity verifier is used only where the
 ///     precompile is absent. That ordering matters: falling back whenever the
@@ -202,13 +202,19 @@ contract HybridAccountV2 {
     /// Try the native precompile first; its verdict is FINAL whenever it answers.
     /// Only a chain without the precompile (no answer at all) falls through to the
     /// Solidity verifier.
-    function _verifyQuantum(bytes calldata pqKey, bytes32 h, bytes calldata sig)
+    ///
+    /// Input is pk || sig || msg, the format of XDC's 0x0113. A precompile that
+    /// expects another order (BNB's takes pk || msg || sig) would answer "invalid"
+    /// to every signature, and because the answer is final the funds would be
+    /// locked. Do not configure one here; HybridAccountV3 supports both orders and
+    /// refuses to deploy unless a real signature verifies.
+    function _verifyQuantum(bytes memory pqKey, bytes32 h, bytes memory sig)
         private view returns (bool ok, bool viaPrecompile)
     {
         address pc = pqPrecompile;
         if (pc != address(0)) {
             (bool called, bytes memory out) =
-                pc.staticcall(abi.encodePacked(pqKey, h, sig));
+                pc.staticcall(abi.encodePacked(pqKey, sig, h));
             if (called && out.length == 32) {
                 return (abi.decode(out, (uint256)) == 1, true);
             }
@@ -257,7 +263,8 @@ contract HybridAccountV2 {
         if (uint256(s) > HALF_ORDER) return bytes4(0);
         if (keccak256(pqKey) != pqKeyCommitment) return bytes4(0);
         if (ecrecover(hash, v, r, s) != classicalOwner) return bytes4(0);
-        if (!verifier.verify(pqKey, hash, sig)) return bytes4(0);
+        (bool ok,) = _verifyQuantum(pqKey, hash, sig);
+        if (!ok) return bytes4(0);
         return ERC1271_MAGIC;
     }
 
