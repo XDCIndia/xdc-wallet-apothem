@@ -1,1 +1,5 @@
 cryptography==50.0.0
+web3==8.0.0
+eth-tester[py-evm]
+py-solc-x
+slh-dsa==0.2.5
