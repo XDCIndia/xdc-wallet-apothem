@@ -37,8 +37,11 @@ struct PackedUserOperation {
 ///  - An ERC-4337 EntryPoint is optional (zero = off) and fixed for life. It is
 ///    TRUSTED: it can make this account pay without showing a signature. That is
 ///    why setupDigest covers it: a deployer cannot slip in another one.
-///  - There is no recovery path. Lose one key, or have one verifier stop working,
-///    and the funds are stuck: every extra signer adds security and adds that risk.
+///  - Recovery is optional and OFF by default. Without it, one lost key or one broken
+///    verifier locks the funds. With it, a second, separate set of keys can replace the
+///    signers after a wait of at least MIN_RECOVERY_DELAY, and the current set can stop
+///    that. It needs ECDSA and post-quantum signatures too, so it is no weak back door.
+///    Give it other verifier contracts: the same broken verifier would break both sets.
 ///
 /// Constructor proofs count towards the 49,152-byte initcode limit, so very large
 /// signatures (SLH-DSA-192f and up) have to be added by rotation after deployment.
@@ -55,6 +58,11 @@ contract HybridAccountV3 {
     uint8 public constant KIND_CANCEL_ROTATION = 5;
     uint8 public constant KIND_MESSAGE = 6; // ERC-1271
     uint8 public constant KIND_USEROP = 7; // ERC-4337
+    uint8 public constant KIND_SET_RECOVERY = 8;
+    uint8 public constant KIND_CANCEL_RECOVERY = 9;
+    uint8 public constant KIND_RECOVER = 10; // signed by the recovery set
+
+    uint256 public constant MIN_RECOVERY_DELAY = 7 days;
 
     uint256 public constant MAX_SIGNERS = 4;
     uint256 public constant MAX_RETURNDATA = 1024;
@@ -107,6 +115,12 @@ contract HybridAccountV3 {
 
     mapping(uint192 => uint64) public sequences;
 
+    bytes32 public recoveryConfig; // configHash of the recovery set, 0 if recovery is off
+    uint256 public recoveryDelay;
+    uint64 public recoverySequence; // +1 per recovery proposal
+    bytes32 public pendingRecovery; // configHash of the proposed new set, 0 if none
+    uint256 public recoveryReadyAt;
+
     event Executed(uint192 indexed channel, uint64 indexed sequence, address indexed target, uint256 value);
     event BatchExecuted(uint192 indexed channel, uint64 indexed sequence, uint256 calls);
     event Cancelled(uint192 indexed channel, uint64 indexed sequence);
@@ -115,6 +129,9 @@ contract HybridAccountV3 {
     event ConfigSet(uint64 indexed epoch, address owner, Signer[] signers);
     event RotationProposed(bytes32 indexed config, uint256 readyAt);
     event RotationCancelled(bytes32 indexed config);
+    event RecoverySet(bytes32 indexed config, uint256 delay);
+    event RecoveryProposed(bytes32 indexed config, uint256 readyAt);
+    event RecoveryCancelled(bytes32 indexed config);
 
     error Expired();
     error BadSignerSet();
@@ -130,6 +147,10 @@ contract HybridAccountV3 {
     error RotationNotReady();
     error NotEntryPoint();
     error BadEntryPoint();
+    error RecoveryDelayTooShort();
+    error NotRecoverySet();
+    error NoSuchRecovery();
+    error RecoveryNotReady();
 
     /// `proof` signs setupDigest(owner_, signers_, delay, entryPoint_) with every key.
     constructor(address owner_, Signer[] memory signers_, uint256 delay, address entryPoint_,
@@ -281,13 +302,95 @@ contract HybridAccountV3 {
             revert NoSuchRotation();
         }
         if (block.timestamp < pendingReadyAt) revert RotationNotReady();
-        delete pendingConfig;
-        delete pendingReadyAt;
         _setConfig(epoch + 1, newOwner, next);
         _leave();
     }
 
+    // --------------------------------------------------------------- recovery
+    /// What the recovery set signs to prove that it works before it is accepted.
+    function recoveryProofDigest(bytes32 config, uint256 delay) public view returns (bytes32) {
+        return sha256(abi.encode(SETUP_DOMAIN, block.chainid, address(this), configId, config, delay,
+                                 KIND_SET_RECOVERY));
+    }
+
+    /// Turns recovery on, changes it, or (zero owner, no signers, zero delay) turns it
+    /// off. `a` is signed by the current set over sha256(abi.encode(config, delay)),
+    /// `proof` by the recovery set. Drops a recovery that is waiting.
+    function setRecovery(address recOwner, Signer[] calldata recSet, uint256 delay, Auth calldata a,
+                         Sigs calldata proof) external {
+        _enter();
+        bytes32 config;
+        if (recOwner != address(0) || recSet.length != 0) {
+            config = configHash(recOwner, recSet);
+            if (delay < MIN_RECOVERY_DELAY) revert RecoveryDelayTooShort();
+            _checkSet(recOwner, recSet);
+            _verifyAll(recOwner, recSet, recoveryProofDigest(config, delay), proof);
+        } else if (delay != 0) {
+            revert BadSignerSet();
+        }
+        _authorise(KIND_SET_RECOVERY, a, sha256(abi.encode(config, delay)));
+        recoveryConfig = config;
+        recoveryDelay = delay;
+        _dropRecovery();
+        emit RecoverySet(config, delay);
+        _leave();
+    }
+
+    /// Starts the wait. `approval` is signed by the recovery set over
+    /// digest(KIND_RECOVER, 0, recoverySequence, deadline, configHash(newOwner, next)),
+    /// `proof` by the new set over rotationProofDigest(newOwner, next).
+    function proposeRecovery(address recOwner, Signer[] calldata recSet, address newOwner,
+                             Signer[] calldata next, uint256 deadline, Sigs calldata approval,
+                             Sigs calldata proof) external {
+        _enter();
+        if (recoveryConfig == bytes32(0) || configHash(recOwner, recSet) != recoveryConfig) {
+            revert NotRecoverySet();
+        }
+        if (block.timestamp > deadline) revert Expired();
+        bytes32 h = configHash(newOwner, next);
+        _verifyAll(recOwner, recSet, digest(KIND_RECOVER, 0, recoverySequence, deadline, h), approval);
+        _checkSet(newOwner, next);
+        _verifyAll(newOwner, next, rotationProofDigest(newOwner, next), proof);
+        ++recoverySequence;
+        pendingRecovery = h;
+        recoveryReadyAt = block.timestamp + recoveryDelay;
+        emit RecoveryProposed(h, recoveryReadyAt);
+        _leave();
+    }
+
+    /// The current set stops a recovery it did not want. Replace the recovery set too,
+    /// with setRecovery: whoever proposed this holds its keys.
+    function cancelRecovery(Auth calldata a) external {
+        _enter();
+        bytes32 h = pendingRecovery;
+        if (h == bytes32(0)) revert NoSuchRecovery();
+        _authorise(KIND_CANCEL_RECOVERY, a, h);
+        _dropRecovery();
+        emit RecoveryCancelled(h);
+        _leave();
+    }
+
+    /// Anyone may finish a recovery once the wait is over.
+    function applyRecovery(address newOwner, Signer[] calldata next) external {
+        _enter();
+        if (pendingRecovery == bytes32(0) || configHash(newOwner, next) != pendingRecovery) {
+            revert NoSuchRecovery();
+        }
+        if (block.timestamp < recoveryReadyAt) revert RecoveryNotReady();
+        _setConfig(epoch + 1, newOwner, next);
+        _leave();
+    }
+
+    function _dropRecovery() private {
+        delete pendingRecovery;
+        delete recoveryReadyAt;
+    }
+
+    /// Also drops every waiting change: it was approved for the set that now ends.
     function _setConfig(uint64 epoch_, address owner_, Signer[] memory set) private {
+        delete pendingConfig;
+        delete pendingReadyAt;
+        _dropRecovery();
         epoch = epoch_;
         owner = owner_;
         delete _signers;
