@@ -2,11 +2,14 @@
 // The local node has unlocked accounts, so only the methods listed here are let through.
 // usage: node server/server.ts [PORT]
 // LAN=1 serves the whole local network instead of this machine only. APP_HOSTS=a,b adds host names it answers to.
+import { createHash } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import { hostname, networkInterfaces } from "node:os";
 import { extname, join, normalize } from "node:path";
+import { promisify } from "node:util";
+import { brotliCompress, constants, gzip } from "node:zlib";
 import { isAddress, parseEther, type Address, type Hex } from "viem";
 import type { ChainState } from "../src/chains.ts";
 import { Rpc } from "../src/rpc.ts";
@@ -72,6 +75,23 @@ function loadChains(): ChainState[] {
 }
 loadChains();
 
+interface Asset { changed: number; etag: string; body: Buffer; packed?: { br: Buffer; gzip: Buffer } }
+const assets = new Map<string, Promise<Asset>>();
+const [br, gz] = [promisify(brotliCompress), promisify(gzip)];
+/** A file of the page, packed once for each version of it. */
+async function asset(file: string): Promise<Asset> {
+  const path = join("public", file), changed = (await stat(path)).mtimeMs, known = assets.get(path);
+  if (known && (await known.catch(() => null))?.changed === changed) return known;
+  const made = (async (): Promise<Asset> => {
+    const body = await readFile(path), etag = `W/"${createHash("sha256").update(body).digest("base64url").slice(0, 22)}"`;
+    if (!/\.(html|js|css|svg|json)$/.test(file)) return { changed, etag, body }; // fonts are packed already
+    return { changed, etag, body, packed: { br: await br(body, { params: { [constants.BROTLI_PARAM_QUALITY]: 9 } }), gzip: await gz(body) } };
+  })();
+  assets.set(path, made);
+  made.catch(() => assets.delete(path));
+  return made;
+}
+
 function reply(res: ServerResponse, code: number, body: unknown): void {
   res.writeHead(code, { "content-type": "application/json" }).end(JSON.stringify(body));
 }
@@ -136,10 +156,16 @@ const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> 
     if (req.method !== "GET") return reply(res, 405, { error: "Method not allowed" });
     if (path === "/api/config") return reply(res, 200, loadChains().map(({ rpc: _, ...s }) => s));
     const file = normalize(path === "/" ? "/index.html" : path);
-    const body = file.includes("..") ? null : await readFile(join("public", file)).catch(() => null);
-    if (!body) return reply(res, 404, { error: "Not found" });
+    const a = file.includes("..") ? null : await asset(file).catch(() => null);
+    if (!a) return reply(res, 404, { error: "Not found" });
+    // no-cache means "ask first": a browser that has this version gets an empty 304 answer.
+    const same = { etag: a.etag, "cache-control": "no-cache", vary: "accept-encoding" };
+    if (req.headers["if-none-match"] === a.etag) return void res.writeHead(304, same).end();
+    const takes = String(req.headers["accept-encoding"] ?? ""), how = a.packed && (/\bbr\b/.test(takes) ? "br" : /\bgzip\b/.test(takes) ? "gzip" : undefined);
+    const body = how ? a.packed![how] : a.body;
     res.writeHead(200, {
-      "content-type": TYPES[extname(file)] ?? "application/octet-stream", "cache-control": "no-cache", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer",
+      ...same, ...(how ? { "content-encoding": how } : {}), "content-length": body.length,
+      "content-type": TYPES[extname(file)] ?? "application/octet-stream", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer",
       "content-security-policy": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; frame-ancestors 'none'",
     }).end(body);
   } catch (e) {
