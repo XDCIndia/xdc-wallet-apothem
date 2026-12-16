@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>XDC quantum wallet</title>
+<meta name="description" content="A wallet that needs both a classic and a post-quantum signature, next to a live 3D view of the test chain it runs on.">
+<link rel="icon" href="icon.svg">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<main>
+  <aside>
+    <header>
+      <h1>XDC quantum wallet</h1>
+      <select id="chain" aria-label="Test chain"></select>
+      <p id="net">Connecting to the chain</p>
+    </header>
+
+    <section id="watch" hidden>
+      <h2>View only</h2>
+      <p id="why"></p>
+    </section>
+
+    <section id="create" hidden>
+      <p class="lead">Every payment needs your normal signature and a post-quantum one. An attacker who breaks only one of them gets nothing.</p>
+      <fieldset>
+        <legend>Signatures on this wallet</legend>
+        <label class="pick"><input type="radio" name="set" value="ML-DSA-65,SLH-DSA-128s" checked><span><b>Strongest</b>ECDSA, ML-DSA-65 and SLH-DSA-128s. Signing can take several seconds.</span></label>
+        <label class="pick"><input type="radio" name="set" value="ML-DSA-65"><span><b>Fastest</b>ECDSA and ML-DSA-65. Signing is near instant.</span></label>
+      </fieldset>
+      <button id="make" class="main">Create test wallet</button>
+      <button id="restore" class="text">Restore from a backup file</button>
+    </section>
+
+    <section id="wallet" hidden>
+      <div class="purse">
+        <p id="balance">0 XDC</p>
+        <button id="addr" class="text" title="Copy the wallet address"></button>
+        <button id="top" class="small">Add 25 test XDC</button>
+      </div>
+      <form id="send" novalidate>
+        <label for="to">Send to</label>
+        <input id="to" autocomplete="off" spellcheck="false" placeholder="0x address">
+        <label for="amount">Amount in XDC</label>
+        <div class="line"><input id="amount" inputmode="decimal" autocomplete="off" value="1"><button class="main">Sign and send</button></div>
+      </form>
+      <form id="attack">
+        <h2>Attack this wallet</h2>
+        <label for="stolen">Keys the attacker has broken</label>
+        <select id="stolen"></select>
+        <button class="danger">Try to steal 1 XDC</button>
+      </form>
+    </section>
+
+    <p id="status" role="status"></p>
+
+    <section id="log" hidden>
+      <h2>Activity</h2>
+      <ol id="rows"></ol>
+    </section>
+
+    <details id="keys" hidden>
+      <summary>Keys and backup</summary>
+      <p>Your keys are stored in this browser without a password, so use this wallet for test XDC only. Losing any one key locks the wallet.</p>
+      <button id="backup" class="small">Download key backup</button>
+      <button id="forget" class="small">Remove from this browser</button>
+    </details>
+    <input type="file" id="file" accept="application/json" aria-label="Backup file" hidden>
+    <p class="note">Test network only. The wallet contracts have not been audited.</p>
+  </aside>
+
+  <div id="stage">
+    <div id="gl"></div>
+    <div id="gates" aria-hidden="true"></div>
+    <div id="pulse"><b id="height"></b><span id="pace"></span></div>
+    <section id="card" aria-live="polite" hidden>
+      <button id="shut">Close</button>
+      <h2 id="cardt"></h2>
+      <dl id="cardb"></dl>
+    </section>
+  </div>
+</main>
+<script type="module" src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,68 @@
+// Small JSON-RPC client plus legacy-transaction sending. Works in the browser and in Node.
+import { keccak256, toHex, type Address, type Hex } from "viem";
+import { privateKeyToAccount } from "viem/accounts";
+
+export interface RpcReply { result?: unknown; error?: { code: number; message: string; data?: unknown } }
+export interface Receipt { status: Hex; blockNumber: Hex; gasUsed: Hex; contractAddress: Address | null; transactionHash: Hex }
+
+export class Rpc {
+  readonly url: string;
+  constructor(url: string) { this.url = url; }
+
+  /** Public nodes drop the odd request, so anything except sending a transaction is tried three times. */
+  async raw(method: string, params: unknown[]): Promise<RpcReply> {
+    for (let left = method === "eth_sendRawTransaction" ? 0 : 2; ; left--) {
+      try { return await this.once(method, params); } catch (e) {
+        if (left <= 0) throw e;
+        await new Promise((f) => setTimeout(f, 600));
+      }
+    }
+  }
+
+  private async once(method: string, params: unknown[]): Promise<RpcReply> {
+    const r = await fetch(this.url, {
+      method: "POST", headers: { "content-type": "application/json" }, signal: AbortSignal.timeout(20_000),
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    });
+    if (!r.ok) throw new Error(`The node answered HTTP ${r.status}`);
+    return (await r.json()) as RpcReply;
+  }
+
+  async call<T>(method: string, params: unknown[] = []): Promise<T> {
+    const r = await this.raw(method, params);
+    if (r.error) throw new Error(`${method}: ${r.error.message}`);
+    return r.result as T;
+  }
+
+  async balance(a: Address): Promise<bigint> { return BigInt(await this.call<Hex>("eth_getBalance", [a, "latest"])); }
+
+  /** Sends from a local key. Without `gas` the node's estimate plus 12% is used, up to the 2^24 limit per transaction. */
+  async send(sk: Hex, chainId: number, tx: { to?: Address; data?: Hex; value?: bigint; gas?: bigint }): Promise<Hex> {
+    const from = privateKeyToAccount(sk);
+    const body = { from: from.address, ...(tx.to ? { to: tx.to } : {}), data: tx.data ?? "0x", value: toHex(tx.value ?? 0n) };
+    const [nonce, price, gas] = await Promise.all([
+      this.call<Hex>("eth_getTransactionCount", [from.address, "pending"]),
+      this.call<Hex>("eth_gasPrice"),
+      tx.gas ?? this.call<Hex>("eth_estimateGas", [body]).then((g) => { const x = (BigInt(g) * 112n) / 100n, max = 1n << 24n; return x > max ? max : x; }),
+    ]);
+    const raw = await from.signTransaction({
+      type: "legacy", chainId, nonce: Number(nonce), gasPrice: (BigInt(price) * 108n) / 100n, gas,
+      to: tx.to ?? null, data: tx.data ?? "0x", value: tx.value ?? 0n,
+    });
+    // The hash is known before sending. If the connection fails the transaction may still have gone
+    // through, so report the hash and let the receipt decide. A refusal by the node is a real error.
+    const reply = await this.raw("eth_sendRawTransaction", [raw]).catch(() => null);
+    if (reply?.error && !/already known/i.test(reply.error.message)) throw new Error(`The node refused the transaction: ${reply.error.message}`);
+    return keccak256(raw);
+  }
+
+  async receipt(hash: Hex, timeoutMs = 60_000): Promise<Receipt> {
+    const end = Date.now() + timeoutMs;
+    while (Date.now() < end) {
+      const r = await this.call<Receipt | null>("eth_getTransactionReceipt", [hash]).catch(() => null);
+      if (r) return r;
+      await new Promise((f) => setTimeout(f, 400));
+    }
+    throw new Error(`No answer from the chain after ${timeoutMs / 1000} s. The transaction may still arrive, so check the balance before you try again. ${hash}`);
+  }
+}

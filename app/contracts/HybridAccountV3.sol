@@ -1,0 +1,334 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.30;
+
+import {IPQVerifier} from "./PQVerifiers.sol";
+
+/// @title HybridAccountV3
+/// @notice A smart account that moves funds only when ECDSA AND every configured
+///         post-quantum signature agree. Unlike v1/v2 the post-quantum part is a
+///         list of 1 to 4 signers, each with its own scheme, and it can be changed.
+///
+/// UNAUDITED, TESTNET ONLY.
+///
+/// Rules:
+///  - ALL signers must sign. There is no threshold and no "any one of" mode: an OR
+///    over schemes is only as strong as its weakest member.
+///  - Every signed digest commits to the whole signer set (`configId`), so a
+///    signature made for one set is worthless under any other.
+///  - A signer set is accepted only with proof that it works: the constructor and
+///    proposeRotation both run a real signature through every verifier, by the same
+///    code path payments use. A wrong precompile address, input order or key
+///    therefore fails at setup instead of locking funds later.
+///  - Changing the set needs all current signatures, plus that proof from the new
+///    set, plus a delay. The current set can cancel it during the delay.
+///  - There is no recovery path. Lose one key, or have one verifier stop working,
+///    and the funds are stuck: every extra signer adds security and adds that risk.
+///
+/// Constructor proofs count towards the 49,152-byte initcode limit, so very large
+/// signatures (SLH-DSA-192f and up) have to be added by rotation after deployment.
+contract HybridAccountV3 {
+    bytes32 private constant DOMAIN = sha256("XDC-HybridAccount-v3");
+    bytes32 private constant SETUP_DOMAIN = sha256("XDC-HybridAccount-v3-setup");
+    uint256 private constant HALF_ORDER =
+        0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0;
+
+    uint8 public constant KIND_EXECUTE = 1;
+    uint8 public constant KIND_BATCH = 2;
+    uint8 public constant KIND_CANCEL = 3;
+    uint8 public constant KIND_ROTATE = 4;
+    uint8 public constant KIND_CANCEL_ROTATION = 5;
+    uint8 public constant KIND_MESSAGE = 6; // ERC-1271
+
+    uint256 public constant MAX_SIGNERS = 4;
+    uint256 public constant MAX_RETURNDATA = 1024;
+    bytes4 private constant ERC1271_MAGIC = 0x1626ba7e;
+    bytes32 private constant GUARD_SLOT = keccak256("XDC-HybridAccountV3.guard");
+
+    struct Signer {
+        IPQVerifier verifier;
+        bytes32 keyHash; // keccak256 of the exact key bytes given to the verifier
+    }
+
+    struct PQSig {
+        bytes key;
+        bytes sig;
+    }
+
+    /// One ECDSA signature and one entry per signer, in signer order.
+    struct Sigs {
+        uint8 v;
+        bytes32 r;
+        bytes32 s;
+        PQSig[] pq;
+    }
+
+    struct Auth {
+        uint192 channel;
+        uint256 deadline;
+        Sigs sigs;
+    }
+
+    struct Call {
+        address target;
+        uint256 value;
+        bytes data;
+    }
+
+    /// Seconds between proposing a signer change and applying it.
+    uint256 public immutable rotationDelay;
+
+    address public owner;
+    uint64 public epoch; // +1 per applied rotation
+    bytes32 public configId;
+    Signer[] private _signers;
+
+    bytes32 public pendingConfig; // hash of the proposed owner and signers, 0 if none
+    uint256 public pendingReadyAt;
+
+    mapping(uint192 => uint64) public sequences;
+
+    event Executed(uint192 indexed channel, uint64 indexed sequence, address indexed target, uint256 value);
+    event BatchExecuted(uint192 indexed channel, uint64 indexed sequence, uint256 calls);
+    event Cancelled(uint192 indexed channel, uint64 indexed sequence);
+    event ReturndataTruncated(address indexed target, uint256 offered, uint256 kept);
+    event ConfigSet(uint64 indexed epoch, address owner, Signer[] signers);
+    event RotationProposed(bytes32 indexed config, uint256 readyAt);
+    event RotationCancelled(bytes32 indexed config);
+
+    error Expired();
+    error BadSignerSet();
+    error WrongSignatureCount();
+    error NonCanonicalSignature();
+    error WrongKey(uint256 signer);
+    error ClassicalAuthFailed();
+    error QuantumAuthFailed(uint256 signer);
+    error Reentrancy();
+    error CallFailed(uint256 index);
+    error EmptyBatch();
+    error NoSuchRotation();
+    error RotationNotReady();
+
+    /// `proof` signs setupDigest(owner_, signers_, delay) with every key.
+    constructor(address owner_, Signer[] memory signers_, uint256 delay, Sigs memory proof) {
+        _checkSet(owner_, signers_);
+        _verifyAll(owner_, signers_, setupDigest(owner_, signers_, delay), proof);
+        rotationDelay = delay;
+        _setConfig(0, owner_, signers_);
+    }
+
+    receive() external payable {}
+
+    // ----------------------------------------------------------------- digests
+    function setupDigest(address owner_, Signer[] memory signers_, uint256 delay)
+        public view returns (bytes32)
+    {
+        return sha256(abi.encode(SETUP_DOMAIN, block.chainid, configHash(owner_, signers_), delay));
+    }
+
+    /// What the NEW set signs to prove it works before it can be proposed.
+    function rotationProofDigest(address owner_, Signer[] memory signers_)
+        public view returns (bytes32)
+    {
+        return sha256(abi.encode(SETUP_DOMAIN, block.chainid, address(this), configId,
+                                 configHash(owner_, signers_)));
+    }
+
+    function configHash(address owner_, Signer[] memory signers_) public pure returns (bytes32) {
+        return sha256(abi.encode(owner_, signers_));
+    }
+
+    function digest(uint8 kind, uint192 channel, uint64 sequence, uint256 deadline,
+                    bytes32 payloadHash)
+        public view returns (bytes32)
+    {
+        return sha256(abi.encode(DOMAIN, block.chainid, address(this), configId, kind,
+                                 channel, sequence, deadline, payloadHash));
+    }
+
+    function callHash(Call calldata c) public pure returns (bytes32) {
+        return sha256(abi.encode(c.target, c.value, sha256(c.data)));
+    }
+
+    function batchHash(Call[] calldata cs) public pure returns (bytes32) {
+        bytes32[] memory each = new bytes32[](cs.length);
+        for (uint256 i; i < cs.length; ++i) each[i] = callHash(cs[i]);
+        return sha256(abi.encode(each));
+    }
+
+    function signers() external view returns (Signer[] memory) {
+        return _signers;
+    }
+
+    // ------------------------------------------------------------ verification
+    function _checkSet(address owner_, Signer[] memory set) private view {
+        if (owner_ == address(0) || set.length == 0 || set.length > MAX_SIGNERS) {
+            revert BadSignerSet();
+        }
+        for (uint256 i; i < set.length; ++i) {
+            if (address(set[i].verifier).code.length == 0) revert BadSignerSet();
+            for (uint256 j; j < i; ++j) {
+                if (set[i].keyHash == set[j].keyHash) revert BadSignerSet();
+            }
+        }
+    }
+
+    /// The only place signatures are checked. Reverts unless every one is valid.
+    function _verifyAll(address owner_, Signer[] memory set, bytes32 h, Sigs memory g)
+        private view
+    {
+        if (g.pq.length != set.length) revert WrongSignatureCount();
+        if ((g.v != 27 && g.v != 28) || uint256(g.s) > HALF_ORDER) revert NonCanonicalSignature();
+        if (ecrecover(h, g.v, g.r, g.s) != owner_) revert ClassicalAuthFailed();
+        for (uint256 i; i < set.length; ++i) {
+            if (keccak256(g.pq[i].key) != set[i].keyHash) revert WrongKey(i);
+            if (!set[i].verifier.verify(g.pq[i].key, h, g.pq[i].sig)) revert QuantumAuthFailed(i);
+        }
+    }
+
+    function _authorise(uint8 kind, Auth calldata a, bytes32 payloadHash)
+        private returns (uint64 sequence)
+    {
+        if (block.timestamp > a.deadline) revert Expired();
+        sequence = sequences[a.channel];
+        _verifyAll(owner, _signers, digest(kind, a.channel, sequence, a.deadline, payloadHash), a.sigs);
+        sequences[a.channel] = sequence + 1;
+    }
+
+    // ---------------------------------------------------------------- payments
+    function execute(Call calldata c, Auth calldata a) external returns (bytes memory result) {
+        _enter();
+        uint64 sequence = _authorise(KIND_EXECUTE, a, callHash(c));
+        result = _call(c, 0);
+        emit Executed(a.channel, sequence, c.target, c.value);
+        _leave();
+    }
+
+    function executeBatch(Call[] calldata cs, Auth calldata a) external {
+        if (cs.length == 0) revert EmptyBatch();
+        _enter();
+        uint64 sequence = _authorise(KIND_BATCH, a, batchHash(cs));
+        for (uint256 i; i < cs.length; ++i) _call(cs[i], i);
+        emit BatchExecuted(a.channel, sequence, cs.length);
+        _leave();
+    }
+
+    function cancel(Auth calldata a) external {
+        _enter();
+        emit Cancelled(a.channel, _authorise(KIND_CANCEL, a, bytes32(0)));
+        _leave();
+    }
+
+    // ---------------------------------------------------------- signer changes
+    /// `a` is signed by the current set over configHash(newOwner, next);
+    /// `proof` is signed by the new set over rotationProofDigest(newOwner, next).
+    /// Replaces any earlier proposal and restarts the delay.
+    function proposeRotation(address newOwner, Signer[] calldata next, Auth calldata a,
+                             Sigs calldata proof) external {
+        _enter();
+        bytes32 h = configHash(newOwner, next);
+        _authorise(KIND_ROTATE, a, h);
+        _checkSet(newOwner, next);
+        _verifyAll(newOwner, next, rotationProofDigest(newOwner, next), proof);
+        pendingConfig = h;
+        pendingReadyAt = block.timestamp + rotationDelay;
+        emit RotationProposed(h, pendingReadyAt);
+        _leave();
+    }
+
+    function cancelRotation(Auth calldata a) external {
+        _enter();
+        bytes32 h = pendingConfig;
+        if (h == bytes32(0)) revert NoSuchRotation();
+        _authorise(KIND_CANCEL_ROTATION, a, h);
+        delete pendingConfig;
+        delete pendingReadyAt;
+        emit RotationCancelled(h);
+        _leave();
+    }
+
+    /// Anyone may apply an authorised rotation once the delay is over. Signatures
+    /// made under the old set, used or not, stop being valid here.
+    function applyRotation(address newOwner, Signer[] calldata next) external {
+        _enter();
+        if (pendingConfig == bytes32(0) || configHash(newOwner, next) != pendingConfig) {
+            revert NoSuchRotation();
+        }
+        if (block.timestamp < pendingReadyAt) revert RotationNotReady();
+        delete pendingConfig;
+        delete pendingReadyAt;
+        _setConfig(epoch + 1, newOwner, next);
+        _leave();
+    }
+
+    function _setConfig(uint64 epoch_, address owner_, Signer[] memory set) private {
+        epoch = epoch_;
+        owner = owner_;
+        delete _signers;
+        for (uint256 i; i < set.length; ++i) _signers.push(set[i]);
+        configId = sha256(abi.encode(epoch_, owner_, set));
+        emit ConfigSet(epoch_, owner_, set);
+    }
+
+    // --------------------------------------------------------------- ERC-1271
+    /// The keys sign messageDigest(hash), never `hash` itself. Signing a bare hash
+    /// would let a dapp ask for a "message" that is really a payment digest, and
+    /// would let the signature be replayed on another account with the same keys.
+    function messageDigest(bytes32 hash) public view returns (bytes32) {
+        return digest(KIND_MESSAGE, 0, 0, 0, hash);
+    }
+
+    /// signature = abi.encode(Sigs). Returns 0 for anything invalid or malformed.
+    function isValidSignature(bytes32 hash, bytes calldata signature)
+        external view returns (bytes4)
+    {
+        try this.checkSigs(messageDigest(hash), signature) {
+            return ERC1271_MAGIC;
+        } catch {
+            return bytes4(0);
+        }
+    }
+
+    /// Reverts unless `signature` is valid for `h` under the current set.
+    function checkSigs(bytes32 h, bytes calldata signature) external view {
+        _verifyAll(owner, _signers, h, abi.decode(signature, (Sigs)));
+    }
+
+    // --------------------------------------------------------------- internals
+    function _call(Call calldata c, uint256 index) private returns (bytes memory out) {
+        address target = c.target;
+        uint256 value = c.value;
+        bytes calldata data = c.data;
+        bool ok;
+        uint256 offered;
+        uint256 kept;
+
+        assembly ("memory-safe") {
+            let input := mload(0x40)
+            calldatacopy(input, data.offset, data.length)
+            ok := call(gas(), target, value, input, data.length, 0, 0)
+            offered := returndatasize()
+            kept := offered
+            if gt(kept, MAX_RETURNDATA) { kept := MAX_RETURNDATA }
+            out := mload(0x40)
+            mstore(out, kept)
+            returndatacopy(add(out, 0x20), 0, kept)
+            mstore(0x40, add(add(out, 0x20), and(add(kept, 0x1f), not(0x1f))))
+        }
+
+        if (!ok) revert CallFailed(index);
+        if (offered > kept) emit ReturndataTruncated(target, offered, kept);
+    }
+
+    function _enter() private {
+        bytes32 slot = GUARD_SLOT;
+        uint256 busy;
+        assembly { busy := tload(slot) }
+        if (busy != 0) revert Reentrancy();
+        assembly { tstore(slot, 1) }
+    }
+
+    function _leave() private {
+        bytes32 slot = GUARD_SLOT;
+        assembly { tstore(slot, 0) }
+    }
+}

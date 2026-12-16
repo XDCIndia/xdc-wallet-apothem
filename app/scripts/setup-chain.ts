@@ -1,0 +1,92 @@
+// Measures a chain and prepares it for the app: picks the wallet contract that fits, makes and funds
+// a faucet key, and deploys the shared verifier contracts when the full wallet is used.
+// Safe to repeat. usage: node scripts/setup-chain.ts all | CHAIN_ID [RPC_URL]
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { concatHex, encodeAbiParameters, parseEther, formatEther, toHex, type Address, type Hex } from "viem";
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
+import { CHAINS, type ChainInfo, type ChainState } from "../src/chains.ts";
+import { Rpc } from "../src/rpc.ts";
+import { SCHEMES } from "../src/schemes.ts";
+import type { Artifact } from "../src/wallet.ts";
+
+// The public Hardhat test key that the xOne devnets fund at genesis. Not a secret, never use it for real money.
+const DEV_KEY: Hex = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+const V3_GAS = 16_000_000n, COMPACT_GAS = 1_400_000n;
+
+async function feeAllowed(rpc: Rpc, chainId: number, gas: bigint): Promise<boolean> {
+  // An unfunded key: the node answers "insufficient funds" when the fee is allowed, so nothing is ever sent.
+  const a = privateKeyToAccount(generatePrivateKey());
+  const price = (BigInt(await rpc.call<Hex>("eth_gasPrice")) * 108n) / 100n;
+  const r = await rpc.raw("eth_sendRawTransaction", [await a.signTransaction({ type: "legacy", chainId, nonce: 0, gasPrice: price, gas, to: a.address })]);
+  if (/insufficient funds/i.test(r.error?.message ?? "")) return true;
+  if (/cap/i.test(r.error?.message ?? "")) return false;
+  throw new Error(`Unexpected answer to the fee test: ${r.error?.message ?? "accepted"}`);
+}
+
+/** Falcon signatures whose wallet can be created inside one transaction (2^24 gas). Code storage is far dearer on some chains. */
+async function falconFits(rpc: Rpc, from: Address): Promise<string[]> {
+  const code = BigInt(await rpc.call<Hex>("eth_estimateGas", [{ from, data: "0x611e2d6000f3" }])); // creates 7,725 bytes, the size of V3
+  return ([["Falcon-512", 3_500_000n], ["Falcon-1024", 6_600_000n]] as const).filter(([, check]) => code + check < 1n << 24n).map(([n]) => n);
+}
+
+async function setup(c: ChainInfo): Promise<ChainState> {
+  const rpc = new Rpc(c.rpc);
+  const state: ChainState = { chainId: c.id, rpc: c.rpc, kind: null, reason: "", verifiers: {} };
+  try {
+    if (Number(await rpc.call<Hex>("eth_chainId")) !== c.id) throw new Error("wrong chain id");
+  } catch { return { ...state, reason: "This chain has no public RPC yet." }; }
+
+  for (const s of Object.values(SCHEMES)) {
+    if (s.precompile && (await rpc.call<Hex>("eth_call", [{ to: s.precompile, data: "0x00" }, "latest"])).length === 66) state.verifiers[s.name] = s.precompile;
+  }
+  const native = !!state.verifiers["ML-DSA-65"];
+  if (await feeAllowed(rpc, c.id, V3_GAS)) state.kind = "v3";
+  else if (!native) return { ...state, reason: "This chain has no built-in check for post-quantum signatures, and its fee limit is too low to check them in a contract." };
+  else if (await feeAllowed(rpc, c.id, COMPACT_GAS)) state.kind = "compact";
+  else return { ...state, reason: "This chain's fee limit is too low to create a wallet." };
+
+  const keyFile = `state/faucet-${c.id}.json`;
+  if (!existsSync(keyFile)) writeFileSync(keyFile, JSON.stringify({ sk: generatePrivateKey() }), { mode: 0o600 });
+  const { sk } = JSON.parse(readFileSync(keyFile, "utf8")) as { sk: Hex };
+  const faucet = privateKeyToAccount(sk).address;
+  if ((await rpc.balance(faucet)) < parseEther("500")) {
+    let h: Hex;
+    if (c.local) {
+      const [from] = await rpc.call<Address[]>("eth_accounts");
+      h = await rpc.call<Hex>("eth_sendTransaction", [{ from, to: faucet, value: toHex(parseEther("100000")), gas: toHex(21000) }]);
+    } else h = await rpc.send(DEV_KEY, c.id, { to: faucet, value: parseEther("2000") });
+    if ((await rpc.receipt(h)).status !== "0x1") throw new Error("Funding the faucet failed");
+  }
+
+  if (state.kind === "v3") {
+    const old = existsSync(`state/chain-${c.id}.json`) ? (JSON.parse(readFileSync(`state/chain-${c.id}.json`, "utf8")) as ChainState) : undefined;
+    const load = (n: string): Artifact => JSON.parse(readFileSync(`out/${n}.json`, "utf8")) as Artifact;
+    for (const name of native ? Object.keys(state.verifiers) : await falconFits(rpc, faucet)) {
+      const s = SCHEMES[name as keyof typeof SCHEMES], had = old?.verifiers[name];
+      if (had && had !== s.precompile && (await rpc.call<Hex>("eth_getCode", [had, "latest"])) !== "0x") { state.verifiers[name] = had; continue; }
+      const args = !s.precompile ? encodeAbiParameters([{ type: "uint256" }], [s.name === "Falcon-512" ? 9n : 10n]) : encodeAbiParameters(
+        [{ type: "string" }, { type: "address" }, { type: "uint256" }, { type: "uint256" }, { type: "uint8" }],
+        [s.name, s.precompile, BigInt(s.pkBytes), BigInt(s.sigBytes), 0],
+      );
+      const r = await rpc.receipt(await rpc.send(sk, c.id, { data: concatHex([load(s.precompile ? "PrecompileVerifier" : "FalconVerifier").bytecode, args]) }));
+      if (r.status !== "0x1" || !r.contractAddress) throw new Error(`${s.name} verifier failed to deploy`);
+      state.verifiers[name] = r.contractAddress;
+    }
+  }
+  console.log(`  faucet ${faucet} holds ${formatEther(await rpc.balance(faucet))} XDC`);
+  return state;
+}
+
+const want = process.argv[2];
+if (!want) throw new Error("usage: node scripts/setup-chain.ts all | CHAIN_ID [RPC_URL]");
+const url = process.argv[3];
+const list = want === "all" ? CHAINS : url ? [{ id: Number(want), rpc: url }] : CHAINS.filter((c) => c.id === Number(want));
+if (!list.length) throw new Error(`Chain ${want} is not in src/chains.ts. Give its RPC URL as well.`);
+mkdirSync("state", { recursive: true, mode: 0o700 });
+for (const c of list) {
+  try {
+    const s = await setup(c);
+    writeFileSync(`state/chain-${c.id}.json`, JSON.stringify(s, null, 2));
+    console.log(`${c.id}: ${s.kind ?? "view only"} ${s.reason} ${Object.keys(s.verifiers).join(", ")}`);
+  } catch (e) { console.log(`${c.id}: setup failed, ${e instanceof Error ? e.message : String(e)}`); process.exitCode = 1; }
+}

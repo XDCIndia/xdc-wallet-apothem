@@ -1,5 +1,7 @@
 # XDC Apothem quantum-proofing test for wallet funds
 
+**Wallet app:** [`app/`](app/) is a web wallet for these contracts, with a live 3D view of the chain. Test networks only.
+
 ## Try it live: XDC Post-Quantum Wallet
 
 The [`xdc-post-quantum-wallet/`](xdc-post-quantum-wallet/) folder deploys this wallet on the XDC Apothem testnet with a real on-chain ML-DSA-65 verifier, then runs a valid withdrawal and seven attack attempts. One script, disposable keys, test XDC only. See [its README](xdc-post-quantum-wallet/README.md) to get started.
