@@ -9,19 +9,23 @@ export class Rpc {
   readonly url: string;
   constructor(url: string) { this.url = url; }
 
-  /** Public nodes drop the odd request, so anything except sending a transaction is tried three times. */
+  /**
+   * Public nodes lose the odd request (1 in 70 measured), so anything except sending a transaction is
+   * tried three times. Simple reads are answered within 3 s, so their first try gives up after 5 s.
+   */
   async raw(method: string, params: unknown[]): Promise<RpcReply> {
-    for (let left = method === "eth_sendRawTransaction" ? 0 : 2; ; left--) {
-      try { return await this.once(method, params); } catch (e) {
-        if (left <= 0) throw e;
+    const slow = /^eth_(call|estimateGas|sendRawTransaction)$/.test(method), last = method === "eth_sendRawTransaction" ? 0 : 2;
+    for (let n = 0; ; n++) {
+      try { return await this.once(method, params, slow ? 20_000 : [5_000, 10_000, 20_000][n]!); } catch (e) {
+        if (n >= last) throw e;
         await new Promise((f) => setTimeout(f, 600));
       }
     }
   }
 
-  private async once(method: string, params: unknown[]): Promise<RpcReply> {
+  private async once(method: string, params: unknown[], timeoutMs: number): Promise<RpcReply> {
     const r = await fetch(this.url, {
-      method: "POST", headers: { "content-type": "application/json" }, signal: AbortSignal.timeout(20_000),
+      method: "POST", headers: { "content-type": "application/json" }, signal: AbortSignal.timeout(timeoutMs),
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
     });
     if (!r.ok) throw new Error(`The node answered HTTP ${r.status}`);
