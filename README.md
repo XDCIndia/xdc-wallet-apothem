@@ -69,3 +69,64 @@ consumes, and the human-readable label makes no claim it cannot keep.
 Deliberately **not** adopted: quanta's guardian/device recovery and standhaft's
 CREATE2 factory. Recovery changes the "both signatures, always" trust model and
 deserves its own decision rather than arriving as a side effect.
+
+## HybridAccountV3: more than one post-quantum scheme
+
+`HybridAccountV3.sol` needs ECDSA **and** 1 to 4 post-quantum signatures, each from its own scheme. All of them must be valid; there is no "any one of" mode. The set can be changed later with all current signatures, a proof from the new keys and a delay. Unaudited, testnet only, no recovery path.
+
+Each scheme sits behind a small verifier contract, so the wallet does not depend on what the chain itself signs blocks or transactions with:
+
+- `PrecompileVerifier` (`PQVerifiers.sol`) for a native precompile. The input order is a setting: XDC takes `pk || sig || msg`, BNB takes `pk || msg || sig`.
+- The existing `MLDSA65Adapter` where the chain has no precompile.
+
+Deployment and rotation both run a real signature through every verifier. A wrong address, input order or key is refused there instead of locking the funds. `HybridAccountV2` had exactly that bug: it sent BNB's order to XDC's `0x0113`, which rejected every valid payment. It is fixed here.
+
+Gas for one payment on devnet 20210, 2026-12-15 (calldata costs 68 gas per non-zero byte on that chain, and is most of the total):
+
+| Signers, plus ECDSA | Gas |
+|---|---|
+| ML-DSA-65 | 490,377 |
+| ML-DSA-65 + SLH-DSA-128s | 1,083,438 |
+| ML-DSA-44 + ML-DSA-65 + SLH-DSA-128s | 1,379,128 |
+| ML-DSA-65 in Solidity + SLH-DSA-128s | 2,628,419 |
+
+Tests: `python test_hybrid_v3.py` (local, real signatures, emulated precompiles), `python live_v3.py RPC KEYS.json` (real chain).
+
+The gas figures above are from before the ERC-4337 functions were added. The payment path did not change.
+
+### Features taken from a peer wallet
+
+We compared V3 with [`krzysu/pq-wallet`](https://github.com/krzysu/pq-wallet) at `9d4bbcf` and added the useful parts, written from scratch:
+
+| Feature | How it works here |
+|---|---|
+| ERC-4337 (v0.7) | Optional. `validateUserOp` needs every signature, as `execute` does. `executeUserOp` is for the EntryPoint only. Others can pay the gas. |
+| Address before deployment | `HybridDeployer.sol` (CREATE2). Fund the wallet first, or let the EntryPoint deploy it on first use. |
+| Receiving NFTs | ERC-721 and ERC-1155 "safe" transfers are accepted. |
+| One backup for every key | `wallet_backup.py`: one secret, kept as 24 words or an encrypted file, gives back every key. |
+
+Read these before you use them:
+
+- **The EntryPoint is trusted.** It can make the wallet pay without showing a signature. The setup proof therefore covers its address, and it cannot be changed later. Use zero to turn ERC-4337 off.
+- **Keep the creation code until the wallet is deployed.** The setup proof inside it is randomised. If you lose it, money sent to the future address cannot be reached, even with every key.
+- **One backup is one target.** Whoever gets the 24 words gets every key.
+- We did not check whether an EntryPoint or a bundler runs on XDC mainnet or Apothem.
+
+We did **not** take these parts, because they break the rule that every signature is always needed: ECDSA as a stand-alone signer, switching single schemes on and off, and a router whose owner can disable a scheme.
+
+Tests: `test_v3_features.py` runs against the official EntryPoint v0.7.0 and OpenZeppelin tokens. Its first lines say how to fetch them.
+
+### Falcon and leanXMSS, for chains with no precompile for them
+
+`FalconVerifier.sol` (Falcon-512 and Falcon-1024, NIST round 3 format) and `LeanXmssVerifier.sol` (leanXMSS-Keccak256-144) are plain-Solidity verifiers. Both are unaudited. leanXMSS is stateful: reusing one leaf, for example after restoring an old backup, lets an attacker forge, so it is here for testing and not for user wallets.
+
+Dry runs on the xOne nets 5052, 5053, 5058 and 5059, 2026-12-15 (`sim_chain.py`, `sim_extra.py`: `eth_call` only, nothing stored, verifier code injected where the chain has no precompile):
+
+| Signer, plus ECDSA | Chains | Execution gas, without calldata |
+|---|---|---|
+| ML-DSA-65, precompile | 5058, 5059 | 59k |
+| SLH-DSA-SHA2-128s, precompile | 5058, 5059 | 105k |
+| ML-DSA-65, Solidity | all four | 1.6M |
+| leanXMSS, Solidity | all four | 160k |
+| Falcon-512, Solidity | all four | 2.7M |
+| Falcon-1024, Solidity | all four | 5.4M |
