@@ -6,7 +6,7 @@ import { bytesToHex, keccak256, type Address, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { ecdsaKey, fromWords, schemeSeed, toWords } from "../src/backup.ts";
 import { initCode, salt, walletAddress, xdcForm } from "../src/address.ts";
-import { SCHEMES, type SchemeName } from "../src/schemes.ts";
+import { SCHEMES, SCHEME_STATUS, deprecatedIn, type SchemeName } from "../src/schemes.ts";
 import { KIND, MIN_RECOVERY_DELAY, Wallet, configHash, type Artifact, type Key } from "../src/wallet.ts";
 
 interface Vector {
@@ -77,6 +77,9 @@ const dv = JSON.parse(readFileSync(new URL("../../fixtures/wallet-digest-vectors
   check("digest: recovery proof", w.recoveryProofDigest(acct, next, MIN_RECOVERY_DELAY) === dv.recoveryProofDigest);
   check("digest: setRecovery payload", Wallet.recoveryPayload(next, MIN_RECOVERY_DELAY) === dv.recoveryPayload);
 }
+// Scheme status list: a chain override marks a scheme deprecated; the page then warns and opens Change keys.
+check("status: no scheme is deprecated by default", Object.values(SCHEME_STATUS).every((x) => x.status === "ok") && deprecatedIn(["ML-DSA-44", "ML-DSA-65"]).length === 0);
+check("status: a chain override deprecates one scheme", JSON.stringify(deprecatedIn(["ML-DSA-44", "ML-DSA-65"], { "ML-DSA-44": "test" })) === JSON.stringify([{ scheme: "ML-DSA-44", note: "test" }]));
 check("a mistyped word is refused", (() => { try { fromWords(vectors[0]!.words.replace(/^\S+/, "zoo")); return false; } catch { return true; } })());
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exitCode = fail ? 1 : 0;
