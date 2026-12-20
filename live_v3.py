@@ -22,7 +22,7 @@ def check(name, ok):
 
 def ver(s, layout=PK_SIG_MSG):
     a, npk, nsig = SCHEMES[s]
-    return L.deploy("PrecompileVerifier", s, w3.to_checksum_address("0x%040x" % a), npk, nsig, layout).address
+    return L.deploy("PrecompileVerifier", s, w3.to_checksum_address("0x%040x" % a), npk, nsig, layout, 0).address
 
 
 def account(ks, must=True):

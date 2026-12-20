@@ -96,7 +96,7 @@ def error(call):
 ep, dep = deploy("EntryPoint"), deploy("HybridDeployer")
 sink, bad = deploy("Sink"), deploy("Reverter")
 run({"to": ep.address, "value": 10**19})  # eth_call "from" the EntryPoint needs a balance for gas
-VER = {s: deploy("PrecompileVerifier", s, Web3.to_checksum_address("0x%040x" % a), n, m, PK_SIG_MSG).address
+VER = {s: deploy("PrecompileVerifier", s, Web3.to_checksum_address("0x%040x" % a), n, m, PK_SIG_MSG, 0).address
        for s, (a, n, m) in SCHEMES.items()}
 
 

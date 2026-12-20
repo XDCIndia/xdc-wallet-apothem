@@ -78,7 +78,7 @@ deserves its own decision rather than arriving as a side effect.
 
 Each scheme sits behind a small verifier contract, so the wallet does not depend on what the chain itself signs blocks or transactions with:
 
-- `PrecompileVerifier` (`PQVerifiers.sol`) for a native precompile. The input order is a setting: XDC takes `pk || sig || msg`, BNB takes `pk || msg || sig`.
+- `PrecompileVerifier` (`PQVerifiers.sol`) for a native precompile. The input order is a setting: XDC takes `pk || sig || msg`, BNB takes `pk || msg || sig`, and xOne's generic `PQ_VERIFY` at `0x0101` takes `abi.encode(uint256 schemeId, bytes pk, bytes msg, bytes sig)` (layout `ABI_SCHEME_PK_MSG_SIG`, with the scheme id fixed at deployment: 2 ML-DSA-65, 3 ML-DSA-87, 4 SLH-DSA-128s, 8 ML-DSA-44, 0x0c SLH-DSA-192s, as measured on 5051). `python test_pq_verify_0101.py` checks the encoding byte for byte against the vectors the live 5051 node accepted (`fixtures/`).
 - The existing `MLDSA65Adapter` where the chain has no precompile.
 
 Deployment and rotation both run a real signature through every verifier. A wrong address, input order or key is refused there instead of locking the funds. `HybridAccountV2` had exactly that bug: it sent BNB's order to XDC's `0x0113`, which rejected every valid payment. It is fixed here.

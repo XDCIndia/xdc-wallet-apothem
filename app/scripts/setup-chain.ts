@@ -65,8 +65,8 @@ async function setup(c: ChainInfo): Promise<ChainState> {
       const s = SCHEMES[name as keyof typeof SCHEMES], had = old?.verifiers[name];
       if (had && had !== s.precompile && (await rpc.call<Hex>("eth_getCode", [had, "latest"])) !== "0x") { state.verifiers[name] = had; continue; }
       const args = !s.precompile ? encodeAbiParameters([{ type: "uint256" }], [s.name === "Falcon-512" ? 9n : 10n]) : encodeAbiParameters(
-        [{ type: "string" }, { type: "address" }, { type: "uint256" }, { type: "uint256" }, { type: "uint8" }],
-        [s.name, s.precompile, BigInt(s.pkBytes), BigInt(s.sigBytes), 0],
+        [{ type: "string" }, { type: "address" }, { type: "uint256" }, { type: "uint256" }, { type: "uint8" }, { type: "uint16" }],
+        [s.name, s.precompile, BigInt(s.pkBytes), BigInt(s.sigBytes), s.schemeId ? 2 : 0, s.schemeId ?? 0],
       );
       const r = await rpc.receipt(await rpc.send(sk, c.id, { data: concatHex([load(s.precompile ? "PrecompileVerifier" : "FalconVerifier").bytecode, args]) }));
       if (r.status !== "0x1" || !r.contractAddress) throw new Error(`${s.name} verifier failed to deploy`);

@@ -1,0 +1,24 @@
+block 7199
+code 0x113 0x
+code 0x115 0x
+code 0x101 0x
+code 0x114 0x
+code 0x120 0x
+code 0x26 0x
+code 0x81a3 0x
+0x0113 ML-DSA-65 valid                 call=0001 est=356772 empty=356772 precompile_cost=0 len=5297
+0x0113 ML-DSA-65 1-byte tamper         call=0000 est=356772 empty=356772 precompile_cost=0 len=5297
+0x0115 SLH-128s valid                  call=0001 est=526214 empty=526214 precompile_cost=0 len=7924
+0x0115 SLH-128s tamper                 call=0000 est=526214 empty=526214 precompile_cost=0 len=7924
+0x0101 scheme 0x0002 ML-DSA-65 valid   call=0001 est=374252 empty=374252 precompile_cost=0 len=5568
+0x0101 scheme 0x0002 ML-DSA-65 tamper  call=0000 est=374252 empty=374252 precompile_cost=0 len=5568
+0x0101 scheme 0x0003 ML-DSA-87 valid   call=0001 est=500156 empty=500156 precompile_cost=0 len=7520
+0x0101 scheme 0x0004 SLH-sha2_128s valid call=0001 est=543500 empty=543500 precompile_cost=0 len=8192
+0x0101 scheme 0x0004 SLH-sha2_128s tamper call=0000 est=543500 empty=543500 precompile_cost=0 len=8192
+0x0101 scheme 0x0008 ML-DSA-44 valid   call=0001 est=275180 empty=275180 precompile_cost=0 len=4032
+0x0101 scheme 0x0008 ML-DSA-44 tamper  call=0000 est=275180 empty=275180 precompile_cost=0 len=4032
+0x0101 scheme 0x000c SLH-sha2_192s valid call=0001 est=1084268 empty=1084268 precompile_cost=0 len=16576
+0x0101 scheme 0x000c SLH-sha2_128s valid call=0000 est=543500 empty=543500 precompile_cost=0 len=8192
+0x0101 scheme 0x0063 ML-DSA-65 valid   call=0000 est=374252 empty=374252 precompile_cost=0 len=5568
+0x0101 scheme 3 with ML-DSA-65 data    call=0000 est=374252 empty=374252 precompile_cost=0 len=5568
+0x81a3 leanSPHINCS junk                call={'code': -32000, 'message': 'precompiled contract failed'} est={'code': -32000, 'message': 'precompiled contract failed'} empty=19244 precompile_cost=None len=64
