@@ -30,6 +30,30 @@ Nothing is assumed about a chain. `scripts/setup-chain.ts` measures it and picks
 Measured 2026-12-15: 20220, 5056, 5057 use V3. 5051, 5058, 5059 use Compact (1 XDC fee cap). 20200
 and 5060 use V3 with Falcon. 5052 to 5055 are view only. 5061 has no public RPC. Run the setup again when a chain changes.
 
+## Wallet address, backup words, key changes (v4)
+
+On chains where setup deployed a `HybridDeployer`, a new wallet gets its keys from a 32-byte secret shown
+as 24 backup words, and its address is known before the wallet exists: "Get my address first" shows it
+(0x and xdc forms), money can be received there, and the wallet is created on the first payment. The
+address is `CREATE2(deployer, salt(chain, owner, signers, index), creation code with an empty proof)`; the
+setup proof is handed over by `deployWithProof` during creation, and is still checked. Restoring from the
+words recomputes the same keys and address (`src/backup.ts`, `src/address.ts`, the same arithmetic as
+`../wallet_backup.py` and `../wallet_address.py`). `npm run check:address` checks the app against the
+vectors in `../fixtures/` that `python test_address.py --vectors` produced on a real HybridDeployer.
+
+"Change keys" proposes a new key set (the next generation of the same words), waits the one-hour delay,
+then applies it; "Recovery" turns recovery on, stops a recovery someone else started, and finishes one
+you started from a recovery file (via "Restore from a backup file").
+
+Setup records each chain's genesis hash. When it changes the chain was reset (5051 was, on 2026-12-21, to
+genesis `0x71de9583...fe8a`): setup deploys everything again, and the page tells users whose saved wallet
+was made on the old chain. A scheme marked `deprecated` (`src/schemes.ts`, or `deprecated` in a chain's
+state file) makes the page warn and open "Change keys"; moving away from it is never blocked.
+
+`AA_DIR=... OZ_DIR=... npm run compile` also builds the ERC-4337 v0.7 EntryPoint; setup then deploys it on
+chains that have neither the canonical one nor ours (it is NOT at the canonical address, tell bundlers).
+App wallets keep ERC-4337 off.
+
 ## Run it
 
 Needs Node 24+.
@@ -55,8 +79,14 @@ first wallet.
 - Every visitor from another machine gets 15 requests a second, 2 heavy ones, and 12 faucet payments an hour.
 
 - Keys sit unencrypted in the browser, and the key backup file is plain text.
-- All keys are required and there is no recovery: losing one locks the wallet.
-- The contract can change a wallet's signers, but this page has no screen for that yet.
+- All keys are required. Recovery is off until you turn it on (Recovery, 7-day wait your current keys can
+  stop). The recovery keys use the same verifier contracts as the wallet, so they do not help against a
+  broken verifier, only against lost keys.
+- Recovery keys come from their own 24 words, in a file that is downloaded once and never stored here.
+- After a recovery, the new backup words alone no longer find the wallet (its address came from the old
+  keys): keep the backup file too.
+- Never fund the wallet's ECDSA key address and never sign an EIP-7702 delegation with it: that key alone
+  is not quantum-safe, and only the contract applies the post-quantum check.
 - The vote type shown for a chain is recognised by the size of one vote.
 - The dots on a block count the votes. They do not say which validator signed.
 

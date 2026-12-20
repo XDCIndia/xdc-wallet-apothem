@@ -1,0 +1,23 @@
+{
+ "chainId": 131277322940537,
+ "account": "0x510C6297cC30A058F41eb4AF1BFC9953EaD8b577",
+ "words": "abandon amount liar amount expire adjust cage candy arch gather drum bullet absurd math era live bid rhythm alien crouch range attend journey unaware",
+ "schemes": [
+  "ML-DSA-65",
+  "SLH-DSA-SHA2-128s"
+ ],
+ "verifiers": [
+  "0xF2E246BB76DF876Cef8b38ae84130F4F55De395b",
+  "0xDe09E74d4888Bc4e65F589e8c13Bce9F71DdF4c7"
+ ],
+ "delay": 3600,
+ "owner": "0x308BE15dF2b3280F6Ad9b5095386Bb4c60f04d85",
+ "nextOwner": "0xC874de211F45edd096e720B158fB40423d451C22",
+ "configId": "0x489f394e613633582ab5c7eb7b17d1b6348ca47366a518b0d29714737e325150",
+ "setupDigest": "0x915e09b2746090d0e453390e619cde707a88de43b14e376f5ee1e49e19e892da",
+ "configHashNext": "0xbfd201443575e2c4735264c42a1d589f89c518fa5fd287f8306f1f731e6a93fb",
+ "rotateDigest": "0xe714f7cf8e37be2cd758f1c57ba3f4ecda651d04ff737a326b5d3d3af3c6bc0f",
+ "rotationProofDigest": "0xf02499e5321069d1c33d0288b723db6d8656bfe0d81f12e7071c3cd4be026682",
+ "recoveryProofDigest": "0x53cc213fe240bc1990eb32a18496626b1531b58db7953219b052e013dc1d13ae",
+ "recoveryPayload": "0xe268efb2ce4182485ebdc3a53e7fd34e2315a9ae1b4ee8d3e40a1a03b2dd1909"
+}

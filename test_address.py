@@ -138,6 +138,34 @@ for v in vec:
           and wa.wallet_address(bytes.fromhex(v["bytecode"][2:]), v["deployer"], v["chainId"], kk.owner, kk.signers,
                                 v["delay"], v["entryPoint"], v["index"]) == v["address"])
 
+print("\n5. digest vectors for the app (app/scripts/check-address.ts checks app/src/wallet.ts against them)")
+fixed = bytes(range(32))
+fk = wb.keyset(fixed, SCH, VER)
+facct = account(fk, fund=False)
+nk = wb.keyset(fixed, SCH, VER, generation=1)
+cfg_next = facct.functions.configHash(nk.owner, nk.signers).call()
+dv = {
+    "chainId": CHAIN, "account": facct.address, "words": wb.to_words(fixed), "schemes": SCH, "verifiers": VER, "delay": DELAY,
+    "owner": fk.owner, "nextOwner": nk.owner,
+    "configId": "0x" + facct.functions.configId().call().hex(),
+    "setupDigest": "0x" + setup_digest(fk, DELAY).hex(),
+    "configHashNext": "0x" + cfg_next.hex(),
+    "rotateDigest": "0x" + facct.functions.digest(ROTATE, 1, 0, 2**40, cfg_next).call().hex(),
+    "rotationProofDigest": "0x" + facct.functions.rotationProofDigest(nk.owner, nk.signers).call().hex(),
+    "recoveryProofDigest": "0x" + facct.functions.recoveryProofDigest(cfg_next, 7 * 86400).call().hex(),
+    "recoveryPayload": "0x" + Web3.solidity_keccak(["bytes"], [b""]).hex(),  # replaced below
+}
+import hashlib
+dv["recoveryPayload"] = "0x" + hashlib.sha256(encode(["bytes32", "uint256"], [cfg_next, 7 * 86400])).hexdigest()
+want_vec = os.path.join(HERE, "fixtures", "wallet-digest-vectors.json")
+if "--vectors" in sys.argv or not os.path.exists(want_vec):
+    with open(want_vec, "w", newline="\n") as f:
+        json.dump(dv, f, indent=1)
+    print("  wrote fixtures/wallet-digest-vectors.json")
+old = json.load(open(want_vec))
+same = {k: v for k, v in dv.items() if k not in ("account", "configId", "rotationProofDigest", "recoveryProofDigest", "rotateDigest")}
+check("stored digest vectors still match the contract", all(old[k] == v for k, v in same.items()) and old["chainId"] == CHAIN)
+
 print(f"\n{len(PASS)} passed, {len(FAIL)} failed")
 if FAIL:
     print("failed: " + "; ".join(FAIL))

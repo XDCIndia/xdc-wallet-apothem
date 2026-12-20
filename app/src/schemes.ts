@@ -47,3 +47,28 @@ export const SCHEMES: Record<SchemeName, Scheme> = {
   "ML-DSA-87": { name: "ML-DSA-87", precompile: at("0101"), schemeId: 0x03, pkBytes: 2592, sigBytes: 4627, seedBytes: 32, impl: ml_dsa87 },
   "SLH-DSA-192s": { name: "SLH-DSA-192s", precompile: at("0101"), schemeId: 0x0c, pkBytes: 48, sigBytes: 16224, seedBytes: 72, impl: slh_dsa_sha2_192s },
 };
+
+/**
+ * Whether a scheme is still advised. "deprecated" makes the app warn on every visit and open the key
+ * change, which always stays possible: a deprecated scheme never blocks rotating away from it.
+ * A chain's setup state may override this list (`ChainState.deprecated`), for example after a
+ * published break or a verifier bug.
+ */
+export type SchemeStatus = { status: "ok" | "deprecated"; note: string };
+export const SCHEME_STATUS: Record<SchemeName, SchemeStatus> = {
+  "ML-DSA-44": { status: "ok", note: "FIPS 204, NIST category 2" },
+  "ML-DSA-65": { status: "ok", note: "FIPS 204, NIST category 3" },
+  "ML-DSA-87": { status: "ok", note: "FIPS 204, NIST category 5" },
+  "SLH-DSA-128s": { status: "ok", note: "FIPS 205, hash-based" },
+  "SLH-DSA-192s": { status: "ok", note: "FIPS 205, hash-based" },
+  "Falcon-512": { status: "ok", note: "FN-DSA draft (FIPS 206 not final), checked in Solidity" },
+  "Falcon-1024": { status: "ok", note: "FN-DSA draft (FIPS 206 not final), checked in Solidity" },
+};
+/** The schemes among `used` that are deprecated, after the chain's own overrides. */
+export function deprecatedIn(used: SchemeName[], overrides: Partial<Record<SchemeName, string>> = {}): { scheme: SchemeName; note: string }[] {
+  return used.flatMap((s) => {
+    const o = overrides[s];
+    if (o !== undefined) return [{ scheme: s, note: o }];
+    return SCHEME_STATUS[s].status === "deprecated" ? [{ scheme: s, note: SCHEME_STATUS[s].note }] : [];
+  });
+}

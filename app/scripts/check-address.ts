@@ -7,6 +7,7 @@ import { privateKeyToAccount } from "viem/accounts";
 import { ecdsaKey, fromWords, schemeSeed, toWords } from "../src/backup.ts";
 import { initCode, salt, walletAddress, xdcForm } from "../src/address.ts";
 import { SCHEMES, type SchemeName } from "../src/schemes.ts";
+import { KIND, MIN_RECOVERY_DELAY, Wallet, configHash, type Artifact, type Key } from "../src/wallet.ts";
 
 interface Vector {
   secret: string; words: string; index: number; generation: number; chainId: number; schemes: string[]; seeds: string[];
@@ -46,6 +47,35 @@ for (const v of vectors) {
   check(`${at}: creation code hash`, keccak256(init) === v.initCodeHash);
   const a = walletAddress(v.deployer, sl, init);
   check(`${at}: address`, a === v.address, `${a} ${xdcForm(a)}`);
+}
+// Digests of app/src/wallet.ts against the values the root HybridAccountV3 returned (test_address.py part 5).
+interface Digests {
+  chainId: number; account: Address; words: string; schemes: string[]; verifiers: Address[]; owner: Address; nextOwner: Address;
+  configId: Hex; setupDigest: Hex; configHashNext: Hex; rotateDigest: Hex; rotationProofDigest: Hex; recoveryProofDigest: Hex; recoveryPayload: Hex;
+}
+const dv = JSON.parse(readFileSync(new URL("../../fixtures/wallet-digest-vectors.json", import.meta.url), "utf8")) as Digests;
+{
+  const secret = fromWords(dv.words);
+  const keysAt = async (g: number): Promise<{ owner: Address; keys: Key[] }> => {
+    const keys: Key[] = [];
+    for (const [i, py] of dv.schemes.entries()) {
+      const name = APP[py]!, s = SCHEMES[name];
+      const seed = await schemeSeed(secret, name, s.seedBytes, 0, g);
+      keys.push({ scheme: name, verifier: dv.verifiers[i]!, publicKey: s.impl.keygen(new Uint8Array(Buffer.from(seed.slice(2), "hex"))).publicKey });
+    }
+    return { owner: privateKeyToAccount(await ecdsaKey(secret, 0, g)).address, keys };
+  };
+  const cur = await keysAt(0), next = await keysAt(1);
+  const w = new Wallet("v3", { abi: [], bytecode: "0x" } as Artifact, dv.chainId, cur.owner, cur.keys);
+  const acct = dv.account;
+  check("digest: owner and next owner", cur.owner === dv.owner && next.owner === dv.nextOwner);
+  check("digest: configId (epoch 0)", w.config() === dv.configId);
+  check("digest: setupDigest with the EntryPoint argument", w.setupDigest() === dv.setupDigest);
+  check("digest: configHash of the next set", configHash(next) === dv.configHashNext);
+  check("digest: rotation authorisation", w.authDigest(acct, KIND.ROTATE, 1n, 0n, 2n ** 40n, configHash(next)) === dv.rotateDigest);
+  check("digest: rotation proof", w.rotationProofDigest(acct, next) === dv.rotationProofDigest);
+  check("digest: recovery proof", w.recoveryProofDigest(acct, next, MIN_RECOVERY_DELAY) === dv.recoveryProofDigest);
+  check("digest: setRecovery payload", Wallet.recoveryPayload(next, MIN_RECOVERY_DELAY) === dv.recoveryPayload);
 }
 check("a mistyped word is refused", (() => { try { fromWords(vectors[0]!.words.replace(/^\S+/, "zoo")); return false; } catch { return true; } })());
 console.log(`\n${pass} passed, ${fail} failed`);

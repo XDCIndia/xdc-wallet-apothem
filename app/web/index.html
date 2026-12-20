@@ -29,8 +29,16 @@
         <label class="pick"><input type="radio" name="set" value="ML-DSA-65,SLH-DSA-128s" checked><span><b>Strongest</b>ECDSA, ML-DSA-65 and SLH-DSA-128s. Signing can take several seconds.</span></label>
         <label class="pick"><input type="radio" name="set" value="ML-DSA-65"><span><b>Fastest</b>ECDSA and ML-DSA-65. Signing is near instant.</span></label>
       </fieldset>
+      <p id="future" hidden></p>
       <button id="make" class="main">Create test wallet</button>
+      <button id="early" class="text" hidden>Get my address first, create the wallet later</button>
       <button id="restore" class="text">Restore from a backup file</button>
+      <button id="byWords" class="text">Restore from 24 backup words</button>
+      <form id="words" hidden>
+        <label for="phrase">Your 24 backup words, in order</label>
+        <input id="phrase" autocomplete="off" spellcheck="false">
+        <button class="small">Restore</button>
+      </form>
     </section>
 
     <section id="wallet" hidden>
@@ -63,8 +71,30 @@
     <details id="keys" hidden>
       <summary>Keys and backup</summary>
       <p>Your keys are stored in this browser without a password, so use this wallet for test XDC only. Losing any one key locks the wallet.</p>
+      <p id="phraseNote" hidden></p>
+      <p>Never send money to the wallet's ECDSA key address, and never sign an EIP-7702 delegation with that key. Only the wallet address below the balance holds money. That key alone is not quantum-safe.</p>
       <button id="backup" class="small">Download key backup</button>
+      <button id="showWords" class="small" hidden>Show backup words</button>
       <button id="forget" class="small">Remove from this browser</button>
+    </details>
+
+    <details id="change" hidden>
+      <summary>Change keys</summary>
+      <p id="changeNote">Replace every key of this wallet. The change waits one hour, and until then your current keys can cancel it. Payments signed before the change stop working after it.</p>
+      <label for="rotset">New signatures</label>
+      <select id="rotset"></select>
+      <p></p>
+      <button id="propose" class="small">Propose new keys</button>
+      <button id="applyRot" class="small" hidden>Apply new keys</button>
+      <button id="cancelRot" class="small" hidden>Cancel the change</button>
+    </details>
+
+    <details id="recovery" hidden>
+      <summary>Recovery</summary>
+      <p id="recNote">Off. Without recovery, losing one key locks the wallet. With it, a second set of keys can take over after 7 days, and your current keys can stop that.</p>
+      <button id="recOn" class="small">Turn on recovery</button>
+      <button id="recStop" class="small" hidden>Stop this recovery</button>
+      <button id="recFinish" class="small" hidden>Finish the recovery</button>
     </details>
     <input type="file" id="file" accept="application/json" aria-label="Backup file" hidden>
     <p class="note">Test network only. The wallet contracts have not been audited.</p>
