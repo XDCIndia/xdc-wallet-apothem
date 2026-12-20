@@ -577,7 +577,14 @@ $("recStop").onclick = () => void guarded(recoveryStop);
 $("recFinish").onclick = () => void guarded(recoveryFinish);
 $("restore").onclick = () => $("file").click();
 $("shut").onclick = () => { $("card").hidden = true; };
-for (const r of document.querySelectorAll<HTMLInputElement>("[name=set]")) r.onchange = () => { saved = undefined; render(); };
+for (const r of document.querySelectorAll<HTMLInputElement>("[name=set]")) {
+  r.onchange = () => {
+    // A wallet with an address may already hold money: its keys are never thrown away here.
+    if (saved?.account) { say("This wallet's keys are made. To use other signatures, change keys after it is created.", true); render(); return; }
+    saved = undefined;
+    render();
+  };
+}
 $("top").onclick = () => void guarded(async () => {
   say("Asking the faucet");
   const r = await faucet(saved!.account!, "wallet");
