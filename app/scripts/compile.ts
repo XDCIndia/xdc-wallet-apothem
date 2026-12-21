@@ -21,7 +21,7 @@ function listSources(dir: string): string[] {
 
 const sources: Record<string, { content: string }> = {};
 for (const file of listSources(contractsDir)) {
-  sources[file.slice(root.length + 1)] = { content: readFileSync(file, "utf8") };
+  sources[file.slice(root.length + 1).replaceAll("\\", "/")] = { content: readFileSync(file, "utf8") };
 }
 
 const AA = process.env.AA_DIR, OZ = process.env.OZ_DIR;
