@@ -1,5 +1,8 @@
 // Measures a chain and prepares it for the app: picks the wallet contract that fits, makes and funds
-// a faucet key, and deploys the shared verifier contracts when the full wallet is used.
+// a faucet key, and deploys the shared verifier contracts, a HybridDeployer and (if out/EntryPoint.json
+// exists) an ERC-4337 v0.7 EntryPoint when the full wallet is used.
+// Records the genesis hash: when it changes the chain was reset, everything is deployed again and the
+// page tells users with saved wallets.
 // Safe to repeat. usage: node scripts/setup-chain.ts all | CHAIN_ID [RPC_URL]
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { concatHex, encodeAbiParameters, parseEther, formatEther, toHex, type Address, type Hex } from "viem";
@@ -25,8 +28,27 @@ async function feeAllowed(rpc: Rpc, chainId: number, gas: bigint): Promise<boole
 
 /** Falcon signatures whose wallet can be created inside one transaction (2^24 gas). Code storage is far dearer on some chains. */
 async function falconFits(rpc: Rpc, from: Address): Promise<string[]> {
-  const code = BigInt(await rpc.call<Hex>("eth_estimateGas", [{ from, data: "0x611e2d6000f3" }])); // creates 7,725 bytes, the size of V3
+  const code = BigInt(await rpc.call<Hex>("eth_estimateGas", [{ from, data: "0x612d186000f3" }])); // creates 11,544 bytes, the size of V3 (app build)
   return ([["Falcon-512", 3_500_000n], ["Falcon-1024", 6_600_000n]] as const).filter(([, check]) => code + check < 1n << 24n).map(([n]) => n);
+}
+
+/** The canonical ERC-4337 v0.7 EntryPoint address (deployed through the deterministic deployment proxy). */
+const CANONICAL_ENTRY_POINT: Address = "0x0000000071727De22E5E9d8BAf0edAc6f37da032";
+const hasCode = async (rpc: Rpc, a: Address): Promise<boolean> => (await rpc.call<Hex>("eth_getCode", [a, "latest"])) !== "0x";
+
+/**
+ * An EntryPoint v0.7: the canonical one if the chain has it, else ours from an earlier run, else a new
+ * deployment of out/EntryPoint.json (compile it with `AA_DIR=... npm run compile`). Our copy is NOT at
+ * the canonical address: bundlers must be told its address. Null when there is no artifact.
+ */
+async function entryPoint(rpc: Rpc, chainId: number, sk: Hex, had?: Address): Promise<Address | undefined> {
+  if (await hasCode(rpc, CANONICAL_ENTRY_POINT)) return CANONICAL_ENTRY_POINT;
+  if (had && (await hasCode(rpc, had))) return had;
+  if (!existsSync("out/EntryPoint.json")) return undefined;
+  const art = JSON.parse(readFileSync("out/EntryPoint.json", "utf8")) as Artifact;
+  const r = await rpc.receipt(await rpc.send(sk, chainId, { data: art.bytecode }));
+  if (r.status !== "0x1" || !r.contractAddress) throw new Error("EntryPoint failed to deploy");
+  return r.contractAddress;
 }
 
 async function setup(c: ChainInfo): Promise<ChainState> {
@@ -35,6 +57,16 @@ async function setup(c: ChainInfo): Promise<ChainState> {
   try {
     if (Number(await rpc.call<Hex>("eth_chainId")) !== c.id) throw new Error("wrong chain id");
   } catch { return { ...state, reason: "This chain has no public RPC yet." }; }
+  const before = existsSync(`state/chain-${c.id}.json`) ? (JSON.parse(readFileSync(`state/chain-${c.id}.json`, "utf8")) as ChainState) : undefined;
+  state.genesis = (await rpc.call<{ hash: Hex }>("eth_getBlockByNumber", ["0x0", false])).hash;
+  state.resets = before?.resets ?? [];
+  if (before?.deprecated) state.deprecated = before.deprecated;
+  const reset = !!before?.genesis && before.genesis !== state.genesis;
+  if (reset) {
+    // Nothing deployed before the reset exists any more. Saved wallets are told by the page.
+    state.resets = [{ from: before.genesis!, to: state.genesis, seen: new Date().toISOString() }, ...state.resets].slice(0, 10);
+    console.log(`  ${c.id} was reset: genesis ${before.genesis} -> ${state.genesis}. Deploying again.`);
+  }
 
   for (const s of Object.values(SCHEMES)) {
     if (s.precompile && (await rpc.call<Hex>("eth_call", [{ to: s.precompile, data: "0x00" }, "latest"])).length === 66) state.verifiers[s.name] = s.precompile;
@@ -59,19 +91,27 @@ async function setup(c: ChainInfo): Promise<ChainState> {
   }
 
   if (state.kind === "v3") {
-    const old = existsSync(`state/chain-${c.id}.json`) ? (JSON.parse(readFileSync(`state/chain-${c.id}.json`, "utf8")) as ChainState) : undefined;
+    const old = reset ? undefined : before;
     const load = (n: string): Artifact => JSON.parse(readFileSync(`out/${n}.json`, "utf8")) as Artifact;
     for (const name of native ? Object.keys(state.verifiers) : await falconFits(rpc, faucet)) {
       const s = SCHEMES[name as keyof typeof SCHEMES], had = old?.verifiers[name];
       if (had && had !== s.precompile && (await rpc.call<Hex>("eth_getCode", [had, "latest"])) !== "0x") { state.verifiers[name] = had; continue; }
       const args = !s.precompile ? encodeAbiParameters([{ type: "uint256" }], [s.name === "Falcon-512" ? 9n : 10n]) : encodeAbiParameters(
-        [{ type: "string" }, { type: "address" }, { type: "uint256" }, { type: "uint256" }, { type: "uint8" }],
-        [s.name, s.precompile, BigInt(s.pkBytes), BigInt(s.sigBytes), 0],
+        [{ type: "string" }, { type: "address" }, { type: "uint256" }, { type: "uint256" }, { type: "uint8" }, { type: "uint16" }],
+        [s.name, s.precompile, BigInt(s.pkBytes), BigInt(s.sigBytes), s.schemeId ? 2 : 0, s.schemeId ?? 0],
       );
       const r = await rpc.receipt(await rpc.send(sk, c.id, { data: concatHex([load(s.precompile ? "PrecompileVerifier" : "FalconVerifier").bytecode, args]) }));
       if (r.status !== "0x1" || !r.contractAddress) throw new Error(`${s.name} verifier failed to deploy`);
       state.verifiers[name] = r.contractAddress;
     }
+    if (old?.deployer && (await hasCode(rpc, old.deployer))) state.deployer = old.deployer;
+    else {
+      const r = await rpc.receipt(await rpc.send(sk, c.id, { data: load("HybridDeployer").bytecode }));
+      if (r.status !== "0x1" || !r.contractAddress) throw new Error("HybridDeployer failed to deploy");
+      state.deployer = r.contractAddress;
+    }
+    const ep = await entryPoint(rpc, c.id, sk, old?.entryPoint);
+    if (ep) state.entryPoint = ep;
   }
   console.log(`  faucet ${faucet} holds ${formatEther(await rpc.balance(faucet))} XDC`);
   return state;

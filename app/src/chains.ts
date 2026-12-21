@@ -6,6 +6,16 @@ export interface ChainState {
   kind: "v3" | "compact" | null;
   reason: string;
   verifiers: Record<string, `0x${string}`>;
+  /** Hash of block 0 when setup-chain last measured the chain. A new one means the chain was reset. */
+  genesis?: `0x${string}`;
+  /** v3: HybridDeployer, for wallets whose address is known before they exist. */
+  deployer?: `0x${string}`;
+  /** v3: an ERC-4337 v0.7 EntryPoint on this chain, if setup-chain found or deployed one. */
+  entryPoint?: `0x${string}`;
+  /** Earlier genesis hashes and when the app first saw the new one, newest first. */
+  resets?: { from: `0x${string}`; to: `0x${string}`; seen: string }[];
+  /** Schemes the operator marks as no longer advised on this chain, with the reason shown to users. */
+  deprecated?: Record<string, string>;
 }
 export const CHAINS: ChainInfo[] = [
   { id: 20220, rpc: "http://127.0.0.1:44101", local: true },

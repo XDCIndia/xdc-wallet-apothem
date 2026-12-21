@@ -62,7 +62,7 @@ def refused(name, fn, error):
 
 def verifier(scheme, addr=None, layout=PK_SIG_MSG):
     a, npk, nsig = SCHEMES[scheme]
-    return deploy("PrecompileVerifier", scheme, Web3.to_checksum_address("0x%040x" % (addr or a)), npk, nsig, layout).address
+    return deploy("PrecompileVerifier", scheme, Web3.to_checksum_address("0x%040x" % (addr or a)), npk, nsig, layout, 0).address
 
 
 def account(ks, delay=DELAY, fund=True):

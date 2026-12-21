@@ -78,7 +78,7 @@ deserves its own decision rather than arriving as a side effect.
 
 Each scheme sits behind a small verifier contract, so the wallet does not depend on what the chain itself signs blocks or transactions with:
 
-- `PrecompileVerifier` (`PQVerifiers.sol`) for a native precompile. The input order is a setting: XDC takes `pk || sig || msg`, BNB takes `pk || msg || sig`.
+- `PrecompileVerifier` (`PQVerifiers.sol`) for a native precompile. The input order is a setting: XDC takes `pk || sig || msg`, BNB takes `pk || msg || sig`, and xOne's generic `PQ_VERIFY` at `0x0101` takes `abi.encode(uint256 schemeId, bytes pk, bytes msg, bytes sig)` (layout `ABI_SCHEME_PK_MSG_SIG`, with the scheme id fixed at deployment: 2 ML-DSA-65, 3 ML-DSA-87, 4 SLH-DSA-128s, 8 ML-DSA-44, 0x0c SLH-DSA-192s, as measured on 5051). `python test_pq_verify_0101.py` checks the encoding byte for byte against the vectors the live 5051 node accepted (`fixtures/`).
 - The existing `MLDSA65Adapter` where the chain has no precompile.
 
 Deployment and rotation both run a real signature through every verifier. A wrong address, input order or key is refused there instead of locking the funds. `HybridAccountV2` had exactly that bug: it sent BNB's order to XDC's `0x0113`, which rejected every valid payment. It is fixed here.
@@ -107,6 +107,68 @@ Without it, one lost key or one broken verifier locks the funds for good. `setRe
 - **Use another scheme and verifier contract** for the recovery set, for example ML-DSA-44 beside ML-DSA-65. If both sets use one verifier and it breaks, both are locked out.
 - **Watch for `RecoveryProposed`.** If the recovery keys are stolen and nobody reacts during the wait, the thief gets the wallet.
 - Any completed key change drops a waiting recovery.
+
+## HybridAccountV4: caps, send with undo, freeze key, guardians (branch pq-wallet-v4)
+
+`HybridAccountV4.sol` is V3 with four optional protections, all off until every key turns them on.
+The payment rule does not change: **the ECDSA key AND every post-quantum key sign everything that
+moves funds.** `python test_v4.py` (118 checks), `AA_DIR=aa OZ_DIR=oz python test_paymaster.py` (15).
+
+- **Spending caps.** Per 24 hours, per channel or one default shared by all channels without their own.
+  The allowance refills continuously (no midnight reset). Only value the wallet sends counts; a call with
+  data (token transfer, approval, any contract call) cannot be valued, so on a capped channel it must be
+  scheduled. Tightening is immediate, loosening waits the rotation delay. While a default cap is set,
+  ERC-1271 answers no, because a signed permit would bypass the cap.
+- **Send with undo.** `schedule` holds signed calls until a release time; until then every key can cancel
+  them, afterwards anyone can release them. Over the cap, the release must be at least the rotation delay
+  ahead. A change of signer set voids everything the old set scheduled.
+- **Freeze key.** An extra key, meant to be SLH-DSA and kept apart. One signature freezes payments,
+  releases, ERC-4337 and ERC-1271. It cannot unfreeze, rotate or move anything. A frozen wallet leaves that
+  state only by `escape` (at once, to the set pre-committed by hash when the freeze key was set, which must
+  prove its keys) or by a normal rotation or recovery (every key and the full delay). Freezing does not
+  touch payment sequences.
+- **Recovery modules.** `GuardianRecovery` (k of n guardians, each a full ECDSA + post-quantum set, no key
+  in two guardians) and `InheritanceRecovery` (after N >= 30 idle days a pre-set heir set). They only
+  *propose*: the wallet still waits at least 7 days and the current keys can cancel.
+
+Also on this branch: `PQSafeModule.sol` (the same AND rule as a Safe module: set up once by the Safe, then
+changed only by every current key plus a delay, CALL only; the Safe also needs a guard or retired owner
+keys, or its ECDSA owners can bypass it), `VerifyingPaymaster.sol` (minimal ERC-4337 v0.7 sponsor),
+`KeyPointer.sol` (a post-quantum key stored once as contract code: 1,900 calldata bytes less per ML-DSA-65
+signer and payment, 121,600 gas at 64 gas/byte), and addresses known before deployment
+(`HybridDeployer.deployWithProof`, `wallet_address.py`, `test_address.py`): the address comes back from the
+24 backup words and the index.
+
+### Compared with the xOne 5051 articles
+
+The xdc.dev/xone articles describe wallets where one key, or any one of several schemes, is enough, and
+then add mechanisms against the resulting risks. This wallet requires every key for every payment, which
+removes the need for several of them:
+
+- **No bunker mode is needed.** A bunker mode protects an "any one scheme" wallet once one scheme is
+  thought broken. Here a broken scheme alone moves nothing: the attacker also needs every other key. The
+  response to a broken scheme is an ordinary rotation away from it, which the broken scheme cannot block
+  (the old set signs the change; the broken key is one of several required, not a veto). The freeze key
+  covers the case where *all* keys may be stolen.
+- **No commit-reveal is needed** for payments or for key changes. Commit-reveal protects a transaction
+  whose ECDSA signature, once public, can be forged against by a quantum attacker before it is mined. Here
+  a forged ECDSA signature is worthless without every post-quantum signature over the same digest, and the
+  digest commits to the chain, the wallet, the signer set, the channel, the sequence and the deadline.
+- **Every key change needs the full current set**, a proof of possession from the new set, and a delay.
+  No path accepts `msg.sender` or one key alone, and every change replaces the ECDSA owner too.
+- **Never fund the owner EOA and never sign an EIP-7702 delegation with it.** The owner key is only one
+  input to the contract. An EOA holding funds, or delegating its code by EIP-7702, is protected by ECDSA
+  alone, which is exactly what a quantum attacker breaks. Keep its balance at zero.
+
+### Left out on purpose
+
+- **`dropClassicalKey` (post-quantum only).** Dropping ECDSA turns "ECDSA AND post-quantum" into
+  "post-quantum only": it removes a working, well-studied scheme to save one cheap check, and makes the
+  wallet depend fully on schemes with far less deployment history. A wallet that wants to treat ECDSA as
+  gone can rotate to a fresh ECDSA key it never uses elsewhere; the AND rule still holds.
+- **m-of-n payments.** Any threshold below "all" is an OR over subsets: it is only as strong as the
+  weakest m keys. Thresholds are used where they belong, for *proposing* a recovery (guardians), which still
+  waits 7 days and can be vetoed by the full set.
 
 ### HybridAccount (v1)
 

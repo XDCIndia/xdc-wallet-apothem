@@ -11,6 +11,7 @@
     "build": "npm run compile && node scripts/build-web.ts",
     "setup": "node scripts/setup-chain.ts",
     "check": "node scripts/check-live.ts",
+    "check:address": "node scripts/check-address.ts",
     "start": "node server/server.ts"
   },
   "engines": { "node": ">=24" },

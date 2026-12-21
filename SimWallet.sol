@@ -37,7 +37,7 @@ contract SimWallet {
             address v = sc[i].existing;
             if (v == address(0)) {
                 v = address(new PrecompileVerifier("sim", sc[i].precompile, sc[i].pk, sc[i].sig,
-                    PrecompileVerifier.Layout(sc[i].layout)));
+                    PrecompileVerifier.Layout(sc[i].layout), 0));
             }
             set[i] = HybridAccountV3.Signer(IPQVerifier(v), keyHash[i]);
         }

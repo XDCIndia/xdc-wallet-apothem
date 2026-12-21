@@ -1,5 +1,7 @@
 // Compiles contracts/*.sol with solc and writes one JSON artifact per contract to out/.
-// Any compiler warning or error fails the build.
+// Any compiler warning or error in our contracts fails the build.
+// With AA_DIR (eth-infinitism/account-abstraction at tag v0.7.0) and OZ_DIR (OpenZeppelin v5.0.2) set,
+// also compiles the ERC-4337 v0.7 EntryPoint, which setup-chain.ts deploys where a chain has none.
 import { createRequire } from "node:module";
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -22,6 +24,14 @@ for (const file of listSources(contractsDir)) {
   sources[file.slice(root.length + 1)] = { content: readFileSync(file, "utf8") };
 }
 
+const AA = process.env.AA_DIR, OZ = process.env.OZ_DIR;
+if (AA) sources["aa/core/EntryPoint.sol"] = { content: readFileSync(join(AA, "contracts/core/EntryPoint.sol"), "utf8") };
+const imports = (p: string): { contents: string } | { error: string } => {
+  const file = AA && p.startsWith("aa/") ? join(AA, "contracts", p.slice(3)) : OZ && p.startsWith("@openzeppelin/contracts/") ? join(OZ, "contracts", p.slice(24)) : null;
+  try { return file ? { contents: readFileSync(file, "utf8") } : { error: `not found: ${p}` }; } catch { return { error: `not found: ${p}` }; }
+};
+const ours = (p: { sourceLocation?: { file: string } }): boolean => !/^(aa\/|@openzeppelin\/)/.test(p.sourceLocation?.file ?? "");
+
 const input = {
   language: "Solidity",
   sources,
@@ -34,14 +44,14 @@ const input = {
   },
 };
 
-const output = JSON.parse(solc.compile(JSON.stringify(input))) as {
-  errors?: { severity: string; errorCode?: string; formattedMessage: string }[];
+const output = JSON.parse(solc.compile(JSON.stringify(input), { import: imports })) as {
+  errors?: { severity: string; errorCode?: string; formattedMessage: string; sourceLocation?: { file: string } }[];
   contracts: Record<string, Record<string, { abi: unknown; evm: { bytecode: { object: string }; deployedBytecode: { object: string } } }>>;
 };
 
 // 2394 is solc's general note about transient storage. HybridAccountV3 uses it only for a reentrancy
 // guard that is cleared at the end of every call, the case the note itself calls safe.
-const problems = (output.errors ?? []).filter((p) => p.errorCode !== "2394");
+const problems = (output.errors ?? []).filter((p) => p.errorCode !== "2394" && (p.severity === "error" || ours(p)));
 for (const p of problems) console.error(p.formattedMessage);
 if (problems.length > 0) {
   console.error(`solc ${solc.version()}: ${problems.length} diagnostic(s), failing the build`);

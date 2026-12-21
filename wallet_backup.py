@@ -8,6 +8,9 @@ if wanted, as a password-encrypted file.
     ks = keyset(secret, ["ML-DSA-65"], [verifier])      # same secret, same keys
     save("wallet.json", secret, password); secret = load("wallet.json", password)
 
+The wallet's address comes back too: wallet_address.wallet_address() from these keys and
+the same index gives the address HybridDeployer.deployWithProof uses.
+
 Whoever gets the secret gets every key at once. The words are an encoding of the secret
 only: other wallets accept them but derive different keys from them.
 """
@@ -52,15 +55,30 @@ def _derive(secret, label, index, size):
     return HKDF(hashes.SHA256(), size, None, info).derive(secret)
 
 
-def keyset(secret, schemes, verifiers, index=0):
-    """The wallet keys for `schemes`. `index` gives independent wallets from one secret."""
+def _tag(label, generation):
+    """Generation 0 is the wallet as created; a key change moves to the next generation."""
+    return label if generation == 0 else f"{label}/g{generation}"
+
+
+def seed(secret, scheme, index=0, generation=0):
+    """The key seed of one scheme: 48 bytes, 72 for SLH-DSA-SHA2-192s (3 * n)."""
+    return _derive(secret, _tag(scheme, generation), index, 72 if scheme == "SLH-DSA-SHA2-192s" else 48)
+
+
+def ecdsa_key(secret, index=0, generation=0):
+    d = int.from_bytes(_derive(secret, _tag("ECDSA-secp256k1", generation), index, 48), "big") % (ORDER - 1) + 1
+    return ek.PrivateKey(d.to_bytes(32, "big"))
+
+
+def keyset(secret, schemes, verifiers, index=0, generation=0):
+    """The wallet keys for `schemes`. `index` gives independent wallets from one secret,
+    `generation` the keys a rotation moves to (app/src/backup.ts uses the same rule)."""
     if len(secret) != 32:
         raise ValueError("the secret must be 32 bytes")
     if len(set(schemes)) != len(schemes):
         raise ValueError("each scheme can be used once per index")
-    ks = Keyset([PQKey(s, _derive(secret, s, index, 48)) for s in schemes], verifiers)
-    d = int.from_bytes(_derive(secret, "ECDSA-secp256k1", index, 48), "big") % (ORDER - 1) + 1
-    ks.set_ecdsa(ek.PrivateKey(d.to_bytes(32, "big")))
+    ks = Keyset([PQKey(s, seed(secret, s, index, generation)) for s in schemes], verifiers)
+    ks.set_ecdsa(ecdsa_key(secret, index, generation))
     return ks
 
 

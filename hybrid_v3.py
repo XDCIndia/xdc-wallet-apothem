@@ -10,7 +10,7 @@ from slhdsa.lowlevel.xmss import XMSS
 ORDER = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
 EXECUTE, BATCH, CANCEL, ROTATE, CANCEL_ROTATION, MESSAGE = range(1, 7)
 USEROP, SET_RECOVERY, CANCEL_RECOVERY, RECOVER = range(7, 11)
-PK_SIG_MSG, PK_MSG_SIG = 0, 1
+PK_SIG_MSG, PK_MSG_SIG, ABI_SCHEME_PK_MSG_SIG = 0, 1, 2
 NO_ENTRYPOINT = "0x" + "00" * 20  # ERC-4337 off
 
 # scheme -> (XDC precompile, public key bytes, signature bytes)
@@ -20,31 +20,54 @@ SCHEMES = {
     "ML-DSA-87": (0x0121, 2592, 4627),
     "SLH-DSA-SHA2-128s": (0x0115, 32, 7856),
 }
+# Schemes with no fixed-layout precompile, only xOne's generic 0x0101: (pk bytes, sig bytes).
+# Kept out of SCHEMES because scripts deploy a fixed-layout verifier for each entry there.
+GENERIC_ONLY = {"SLH-DSA-SHA2-192s": (48, 16224)}
+
+
+def sizes(scheme):
+    """(public key bytes, signature bytes) of any scheme this module can sign with."""
+    return GENERIC_ONLY[scheme] if scheme in GENERIC_ONLY else tuple(SCHEMES[scheme][1:])
+
+# xOne's generic PQ_VERIFY precompile (PrecompileVerifier layout ABI_SCHEME_PK_MSG_SIG):
+# scheme -> scheme id, as measured on 5051 (client e43e5b7b). Unknown ids answer 0.
+PQ_VERIFY = 0x0101
+SCHEME_IDS = {
+    "ML-DSA-65": 0x02,
+    "ML-DSA-87": 0x03,
+    "SLH-DSA-SHA2-128s": 0x04,
+    "ML-DSA-44": 0x08,
+    "SLH-DSA-SHA2-192s": 0x0C,
+}
+SLH = {"SLH-DSA-SHA2-128s": slhdsa.sha2_128s, "SLH-DSA-SHA2-192s": slhdsa.sha2_192s}
 
 
 class PQKey:
-    """A fresh key, or with a 48-byte `seed` always the same one (see wallet_backup.py)."""
+    """A fresh key, or with a `seed` always the same one (see wallet_backup.py).
+
+    The seed is 48 bytes, except SLH-DSA-SHA2-192s which takes 3 * 24 = 72."""
 
     def __init__(self, scheme, seed=None):
         self.scheme = scheme
-        if seed is not None and len(seed) != 48:
-            raise ValueError("seed must be 48 bytes")
+        want = 3 * SLH[scheme].n if scheme in SLH and scheme != "SLH-DSA-SHA2-128s" else 48
+        if seed is not None and len(seed) != want:
+            raise ValueError("seed must be %d bytes" % want)
         if scheme.startswith("ML-DSA-"):
             cls = getattr(mldsa, "MLDSA%sPrivateKey" % scheme[7:])
             k = cls.generate() if seed is None else cls.from_seed_bytes(seed[:32])
             self.pk, self.sign = k.public_key().public_bytes_raw(), k.sign
-        elif scheme == "SLH-DSA-SHA2-128s":
-            par = slhdsa.sha2_128s
+        elif scheme in SLH:
+            par, n = SLH[scheme], SLH[scheme].n
             if seed is None:
                 kp = slhdsa.KeyPair.gen(par)
                 self.pk, sec = kp.pub.digest(), kp.sec
-            else:  # FIPS 205 keygen from sk_seed || sk_prf || pk_seed, 16 bytes each
-                root = XMSS(par).node(seed[:16], 0, par.h_m, seed[32:], Address(par.d - 1, 0))
-                self.pk, sec = seed[32:] + root, slhdsa.SecretKey.from_digest(seed + root, par)
+            else:  # FIPS 205 keygen from sk_seed || sk_prf || pk_seed, n bytes each
+                root = XMSS(par).node(seed[:n], 0, par.h_m, seed[2 * n:], Address(par.d - 1, 0))
+                self.pk, sec = seed[2 * n:] + root, slhdsa.SecretKey.from_digest(seed + root, par)
             self.sign = sec.sign_pure
         else:
             raise ValueError(scheme)
-        assert len(self.pk) == SCHEMES[scheme][1]
+        assert len(self.pk) == sizes(scheme)[0]
 
     @property
     def key_hash(self):

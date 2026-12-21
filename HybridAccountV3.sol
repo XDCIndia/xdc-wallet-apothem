@@ -16,6 +16,12 @@ struct PackedUserOperation {
     bytes signature;
 }
 
+/// Implemented by HybridDeployer: hands the setup proof to a wallet it is creating, so the
+/// proof need not be part of the creation code (see the constructor).
+interface IProofSource {
+    function setupProof() external view returns (bytes memory);
+}
+
 /// @title HybridAccountV3
 /// @notice A smart account that moves funds only when ECDSA AND every configured
 ///         post-quantum signature agree. Unlike v1/v2 the post-quantum part is a
@@ -153,10 +159,16 @@ contract HybridAccountV3 {
     error RecoveryNotReady();
 
     /// `proof` signs setupDigest(owner_, signers_, delay, entryPoint_) with every key.
+    /// A proof with v == 0 (never a valid ECDSA signature) means "ask the deploying contract":
+    /// the proof then comes from IProofSource(msg.sender).setupProof(). That keeps the
+    /// randomised signatures out of the creation code, so the CREATE2 address depends only
+    /// on the keys and can be computed, and funded, before any signature exists. The proof
+    /// is checked exactly the same way wherever it comes from.
     constructor(address owner_, Signer[] memory signers_, uint256 delay, address entryPoint_,
                 Sigs memory proof) {
         if (entryPoint_ != address(0) && entryPoint_.code.length == 0) revert BadEntryPoint();
         _checkSet(owner_, signers_);
+        if (proof.v == 0) proof = abi.decode(IProofSource(msg.sender).setupProof(), (Sigs));
         _verifyAll(owner_, signers_, setupDigest(owner_, signers_, delay, entryPoint_), proof);
         rotationDelay = delay;
         entryPoint = entryPoint_;
