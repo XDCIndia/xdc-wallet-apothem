@@ -1,5 +1,6 @@
-// Client side of the two wallet contracts. Every digest is computed here, not asked from the node,
+// Client side of the wallet contracts. Every digest is computed here, not asked from the node,
 // so a lying RPC cannot get a different payment signed.
+//   v4       HybridAccountV4: v3 plus a daily limit, payments that can be undone, and a freeze key
 //   v3       HybridAccountV3 (the root contract: rotation, recovery, ERC-4337, ERC-1271): checks
 //            its own keys when created, signers can be changed
 //   compact  HybridAccountCompact: payments only, for chains that cap the fee of one transaction
@@ -12,7 +13,7 @@ import { initCode, salt, walletAddress, SIGNERS, SIGS } from "./address.ts";
 import type { Rpc } from "./rpc.ts";
 import { SCHEMES, type SchemeName } from "./schemes.ts";
 
-export type Kind = "v3" | "compact";
+export type Kind = "v4" | "v3" | "compact";
 export interface Artifact { abi: Abi; bytecode: Hex }
 export interface Key { scheme: SchemeName; verifier: Address; publicKey: Uint8Array }
 export interface Pay { to: Address; value: bigint; deadline: bigint }
@@ -20,9 +21,14 @@ export interface Pay { to: Address; value: bigint; deadline: bigint }
 export interface Sigs { v: number; r: Hex; s: Hex; pq: Hex[] }
 export interface Refusal { name: string; signer?: number }
 
-export const KIND = { EXECUTE: 1, ROTATE: 4, CANCEL_ROTATION: 5, SET_RECOVERY: 8, CANCEL_RECOVERY: 9, RECOVER: 10 } as const;
-const DOMAIN = sha256(stringToHex("XDC-HybridAccount-v3"));
-const SETUP_DOMAIN = sha256(stringToHex("XDC-HybridAccount-v3-setup"));
+export const KIND = { EXECUTE: 1, ROTATE: 4, CANCEL_ROTATION: 5, SET_RECOVERY: 8, CANCEL_RECOVERY: 9, RECOVER: 10,
+  SET_CAP: 11, SCHEDULE: 12, CANCEL_SCHEDULED: 13, SET_FREEZE: 14 } as const;
+const DOMAIN = { v3: sha256(stringToHex("XDC-HybridAccount-v3")), v4: sha256(stringToHex("XDC-HybridAccount-v4")) };
+const SETUP_DOMAIN = { v3: sha256(stringToHex("XDC-HybridAccount-v3-setup")), v4: sha256(stringToHex("XDC-HybridAccount-v4-setup")) };
+const FREEZE_DOMAIN = sha256(stringToHex("XDC-HybridAccount-v4-freeze"));
+/** v4: the limit shared by every channel that has none of its own. */
+export const DEFAULT_CHANNEL = (1n << 192n) - 1n;
+export const UNLIMITED = (1n << 256n) - 1n;
 export const ROTATION_DELAY = 3600n;
 export const MIN_RECOVERY_DELAY = 7n * 24n * 3600n;
 export const NO_ENTRY_POINT: Address = "0x0000000000000000000000000000000000000000";
@@ -32,13 +38,17 @@ const word = (v: bigint | number | Hex): Hex => padHex(typeof v === "string" ? v
 /** A gas limit that covers one payment with these signatures. Falcon is checked in Solidity, which costs millions. */
 export function payGas(kind: Kind, schemes: SchemeName[]): bigint {
   if (kind === "compact") return 1_400_000n;
-  return 2_500_000n + schemes.reduce((a, s) => a + (s === "Falcon-512" ? 3_000_000n : s === "Falcon-1024" ? 6_000_000n : 0n), 0n);
+  return (kind === "v4" ? 3_500_000n : 2_500_000n) + schemes.reduce((a, s) => a + (s === "Falcon-512" ? 3_000_000n : s === "Falcon-1024" ? 6_000_000n : 0n), 0n);
 }
 
 export async function ecdsa(sk: Hex, digest: Hex): Promise<{ v: number; r: Hex; s: Hex }> {
   const sig = await privateKeyToAccount(sk).sign({ hash: digest }); // r || s || v, low s
   return { r: sig.slice(0, 66) as Hex, s: `0x${sig.slice(66, 130)}`, v: parseInt(sig.slice(130), 16) };
 }
+
+/** Gas to create a wallet, measured on the dearest chains (5056, 5057), where every byte of code costs 1,542 gas. */
+export const createGas = (kind: Kind, schemes: SchemeName[]): bigint =>
+  kind === "compact" ? 1_400_000n : (kind === "v4" ? 34_000_000n : 20_000_000n) + payGas(kind, schemes) - payGas(kind, []);
 
 /** The signer set of a wallet other than this one's current set: a rotation target or a recovery set. */
 export interface KeySet { owner: Address; keys: Key[] }
@@ -47,6 +57,8 @@ const tupleOf = (keys: Key[], g: Sigs): { v: number; r: Hex; s: Hex; pq: { key: 
   ({ v: g.v, r: g.r, s: g.s, pq: keys.map((k, i) => ({ key: bytesToHex(k.publicKey), sig: g.pq[i]! })) });
 /** sha256(abi.encode(owner, signers)): HybridAccountV3.configHash. */
 export const configHash = (set: KeySet): Hex => sha256(encodeAbiParameters([{ type: "address" }, SIGNERS], [set.owner, signersOf(set.keys)]));
+const callHash = (p: { to: Address; value: bigint }): Hex =>
+  sha256(encodeAbiParameters([{ type: "address" }, { type: "uint256" }, { type: "bytes32" }], [p.to, p.value, sha256("0x")]));
 /** An authorisation: channel, deadline and every signature of the current set. */
 export interface Auth { channel: bigint; deadline: bigint; sigs: Sigs }
 
@@ -70,12 +82,14 @@ export class Wallet {
     if (configId) this.configId = configId;
   }
 
+  /** The full wallet contracts, v3 and v4. */
+  private get full(): "v3" | "v4" { if (this.kind === "compact") throw new Error("This wallet can only make payments"); return this.kind; }
   private get signers(): { verifier: Address; keyHash: Hex }[] { return signersOf(this.keys); }
   private tuple(g: Sigs): { v: number; r: Hex; s: Hex; pq: { key: Hex; sig: Hex }[] } { return tupleOf(this.keys, g); }
 
   /** The fingerprint of the signer set that every signature is tied to (configId on the chain). */
   config(): Hex {
-    if (this.kind === "v3") return this.configId ?? sha256(encodeAbiParameters([{ type: "uint64" }, { type: "address" }, SIGNERS], [this.epoch, this.owner, this.signers]));
+    if (this.kind !== "compact") return this.configId ?? sha256(encodeAbiParameters([{ type: "uint64" }, { type: "address" }, SIGNERS], [this.epoch, this.owner, this.signers]));
     return this.keys.reduce<Hex>(
       (c, k) => keccak256(concatHex([c, word(k.verifier), word(k.publicKey.length), word(SCHEMES[k.scheme].sigBytes), keccak256(k.publicKey)])),
       keccak256(word(this.owner)),
@@ -87,7 +101,7 @@ export class Wallet {
     const config = sha256(encodeAbiParameters([{ type: "address" }, SIGNERS], [this.owner, this.signers]));
     return sha256(encodeAbiParameters(
       [{ type: "bytes32" }, { type: "uint256" }, { type: "bytes32" }, { type: "uint256" }, { type: "address" }],
-      [SETUP_DOMAIN, BigInt(this.chainId), config, ROTATION_DELAY, this.entryPoint],
+      [SETUP_DOMAIN[this.full], BigInt(this.chainId), config, ROTATION_DELAY, this.entryPoint],
     ));
   }
   deployData(proof?: Sigs): Hex {
@@ -116,21 +130,21 @@ export class Wallet {
     return sha256(encodeAbiParameters(
       [{ type: "bytes32" }, { type: "uint256" }, { type: "address" }, { type: "bytes32" }, { type: "uint8" },
         { type: "uint192" }, { type: "uint64" }, { type: "uint256" }, { type: "bytes32" }],
-      [DOMAIN, BigInt(this.chainId), account, this.config(), kind, channel, sequence, deadline, payload],
+      [DOMAIN[this.full], BigInt(this.chainId), account, this.config(), kind, channel, sequence, deadline, payload],
     ));
   }
   /** What a NEW set signs to prove it works before a rotation or recovery to it is accepted. */
   rotationProofDigest(account: Address, next: KeySet): Hex {
     return sha256(encodeAbiParameters(
       [{ type: "bytes32" }, { type: "uint256" }, { type: "address" }, { type: "bytes32" }, { type: "bytes32" }],
-      [SETUP_DOMAIN, BigInt(this.chainId), account, this.config(), configHash(next)],
+      [SETUP_DOMAIN[this.full], BigInt(this.chainId), account, this.config(), configHash(next)],
     ));
   }
   /** What a recovery set signs to prove that it works before setRecovery accepts it. */
   recoveryProofDigest(account: Address, recovery: KeySet, delay: bigint): Hex {
     return sha256(encodeAbiParameters(
       [{ type: "bytes32" }, { type: "uint256" }, { type: "address" }, { type: "bytes32" }, { type: "bytes32" }, { type: "uint256" }, { type: "uint8" }],
-      [SETUP_DOMAIN, BigInt(this.chainId), account, this.config(), configHash(recovery), delay, KIND.SET_RECOVERY],
+      [SETUP_DOMAIN[this.full], BigInt(this.chainId), account, this.config(), configHash(recovery), delay, KIND.SET_RECOVERY],
     ));
   }
   /** The payload the current set signs for setRecovery. */
@@ -155,6 +169,45 @@ export class Wallet {
   }
   applyRecoveryData(next: KeySet): Hex { return this.call("applyRecovery", [next.owner, signersOf(next.keys)]); }
 
+  // ---------------------------------------------------------- v4 protections
+  static capPayload(channel: bigint, cap: bigint): Hex { return sha256(encodeAbiParameters([{ type: "uint192" }, { type: "uint256" }], [channel, cap])); }
+  /** What `pendingCap(channel).what` holds while `cap` waits. */
+  static capWaiting(cap: bigint): Hex { return sha256(encodeAbiParameters([{ type: "uint256" }], [cap])); }
+  setCapData(channel: bigint, cap: bigint, a: Auth): Hex { return this.call("setCap", [channel, cap, this.auth(a)]); }
+  applyCapData(channel: bigint, cap: bigint): Hex { return this.call("applyCap", [channel, cap]); }
+
+  static schedulePayload(p: { to: Address; value: bigint }, releaseAt: bigint): Hex {
+    const batch = sha256(encodeAbiParameters([{ type: "bytes32[]" }], [[callHash(p)]]));
+    return sha256(encodeAbiParameters([{ type: "bytes32" }, { type: "uint64" }], [batch, releaseAt]));
+  }
+  scheduleData(p: { to: Address; value: bigint }, releaseAt: bigint, a: Auth): Hex {
+    return this.call("schedule", [[{ target: p.to, value: p.value, data: "0x" }], releaseAt, this.auth(a)]);
+  }
+  cancelScheduledData(id: bigint, a: Auth): Hex { return this.call("cancelScheduled", [id, this.auth(a)]); }
+  releaseData(id: bigint, p: { to: Address; value: bigint }): Hex { return this.call("release", [id, [{ target: p.to, value: p.value, data: "0x" }]]); }
+
+  /** What the freeze key and the escape set sign before they are accepted. */
+  freezeSetupDigest(account: Address, key: Key, escape: KeySet): Hex {
+    return sha256(encodeAbiParameters(
+      [{ type: "bytes32" }, { type: "uint256" }, { type: "address" }, { type: "bytes32" }, { type: "address" }, { type: "bytes32" }, { type: "bytes32" }, { type: "uint8" }],
+      [SETUP_DOMAIN.v4, BigInt(this.chainId), account, this.config(), key.verifier, keccak256(key.publicKey), configHash(escape), KIND.SET_FREEZE],
+    ));
+  }
+  static freezePayload(key: Key, escape: KeySet): Hex {
+    return sha256(encodeAbiParameters([{ type: "address" }, { type: "bytes32" }, { type: "bytes32" }], [key.verifier, keccak256(key.publicKey), configHash(escape)]));
+  }
+  setFreezeData(key: Key, keySig: Hex, escape: KeySet, escapeProof: Sigs, a: Auth): Hex {
+    return this.call("setFreeze", [key.verifier, bytesToHex(key.publicKey), keySig, escape.owner, signersOf(escape.keys), tupleOf(escape.keys, escapeProof), this.auth(a)]);
+  }
+  applyFreezeData(key: Key, escape: KeySet): Hex { return this.call("applyFreeze", [key.verifier, keccak256(key.publicKey), configHash(escape)]); }
+  /** The one thing the freeze key signs. `nonce` is freezeNonce: a freeze signature works once. */
+  freezeDigest(account: Address, nonce: bigint): Hex {
+    return sha256(encodeAbiParameters([{ type: "bytes32" }, { type: "uint256" }, { type: "address" }, { type: "uint64" }], [FREEZE_DOMAIN, BigInt(this.chainId), account, nonce]));
+  }
+  freezeData(publicKey: Uint8Array, sig: Hex): Hex { return this.call("freeze", [bytesToHex(publicKey), sig]); }
+  /** `proof` is signed by the escape set over rotationProofDigest. */
+  escapeData(escape: KeySet, proof: Sigs): Hex { return this.call("escape", [escape.owner, signersOf(escape.keys), tupleOf(escape.keys, proof)]); }
+
   /** A view function of the wallet, read through the RPC. */
   async read<T>(rpc: Rpc, account: Address, fn: string, args: unknown[] = []): Promise<T> {
     const out = await rpc.call<Hex>("eth_call", [{ to: account, data: this.call(fn, args) }, "latest"]);
@@ -168,12 +221,7 @@ export class Wallet {
         word(sequence), word(p.to), word(p.value), word(p.deadline),
       ]));
     }
-    const payload = sha256(encodeAbiParameters([{ type: "address" }, { type: "uint256" }, { type: "bytes32" }], [p.to, p.value, sha256("0x")]));
-    return sha256(encodeAbiParameters(
-      [{ type: "bytes32" }, { type: "uint256" }, { type: "address" }, { type: "bytes32" }, { type: "uint8" },
-        { type: "uint192" }, { type: "uint64" }, { type: "uint256" }, { type: "bytes32" }],
-      [DOMAIN, BigInt(this.chainId), account, this.config(), KIND.EXECUTE, 0n, sequence, p.deadline, payload],
-    ));
+    return this.authDigest(account, KIND.EXECUTE, 0n, sequence, p.deadline, callHash(p));
   }
 
   payData(p: Pay, g: Sigs): Hex {

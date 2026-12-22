@@ -518,8 +518,8 @@ contract HybridAccountV4 {
     }
 
     /// What the freeze key and the escape set sign to prove they work before they are set.
-    function freezeSetupDigest(address verifier, bytes32 keyHash, bytes32 escape) public view returns (bytes32) {
-        return sha256(abi.encode(SETUP_DOMAIN, block.chainid, address(this), configId, verifier, keyHash, escape,
+    function freezeSetupDigest(address verifier, bytes32 keyHash, bytes32 escapeHash) public view returns (bytes32) {
+        return sha256(abi.encode(SETUP_DOMAIN, block.chainid, address(this), configId, verifier, keyHash, escapeHash,
                                  KIND_SET_FREEZE));
     }
 
@@ -535,19 +535,19 @@ contract HybridAccountV4 {
         _enter();
         _notFrozen();
         bytes32 keyHash;
-        bytes32 escape;
+        bytes32 escapeHash;
         if (address(verifier) != address(0)) {
             keyHash = keccak256(freezeKey);
-            escape = configHash(escOwner, escSet);
+            escapeHash = configHash(escOwner, escSet);
             HybridAuth.checkSet(escOwner, escSet);
-            bytes32 d = freezeSetupDigest(address(verifier), keyHash, escape);
+            bytes32 d = freezeSetupDigest(address(verifier), keyHash, escapeHash);
             if (!verifier.verify(freezeKey, d, freezeSig)) revert FreezeAuthFailed();
             HybridAuth.verifyAll(escOwner, escSet, d, escapeProof);
         }
-        bytes32 what = sha256(abi.encode(verifier, keyHash, escape));
+        bytes32 what = sha256(abi.encode(verifier, keyHash, escapeHash));
         _authorise(KIND_SET_FREEZE, a, what);
         if (freezeKeyHash == bytes32(0) && keyHash != bytes32(0)) {
-            _applyFreeze(verifier, keyHash, escape);
+            _applyFreeze(verifier, keyHash, escapeHash);
         } else {
             uint64 at = uint64(block.timestamp + rotationDelay);
             pendingFreeze = Pending(what, at, epoch);
@@ -556,24 +556,24 @@ contract HybridAccountV4 {
         _leave();
     }
 
-    function applyFreeze(IPQVerifier verifier, bytes32 keyHash, bytes32 escape) external {
+    function applyFreeze(IPQVerifier verifier, bytes32 keyHash, bytes32 escapeHash) external {
         _enter();
         _notFrozen();
         Pending memory p = pendingFreeze;
-        if (p.what == bytes32(0) || p.what != sha256(abi.encode(verifier, keyHash, escape)) || p.epoch != epoch) {
+        if (p.what == bytes32(0) || p.what != sha256(abi.encode(verifier, keyHash, escapeHash)) || p.epoch != epoch) {
             revert NoSuchChange();
         }
         if (block.timestamp < p.readyAt) revert NotReady();
-        _applyFreeze(verifier, keyHash, escape);
+        _applyFreeze(verifier, keyHash, escapeHash);
         _leave();
     }
 
-    function _applyFreeze(IPQVerifier verifier, bytes32 keyHash, bytes32 escape) private {
+    function _applyFreeze(IPQVerifier verifier, bytes32 keyHash, bytes32 escapeHash) private {
         delete pendingFreeze;
         freezeVerifier = verifier;
         freezeKeyHash = keyHash;
-        escapeConfig = escape;
-        emit FreezeSet(address(verifier), keyHash, escape);
+        escapeConfig = escapeHash;
+        emit FreezeSet(address(verifier), keyHash, escapeHash);
     }
 
     /// One signature of the freeze key freezes the wallet. Nothing else.

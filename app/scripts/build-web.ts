@@ -11,7 +11,7 @@ const wallet: Plugin = {
         const { abi, bytecode } = JSON.parse(readFileSync(`out/${n}.json`, "utf8")) as Record<string, unknown>;
         return { abi, bytecode };
       };
-      return { loader: "json", contents: JSON.stringify({ v3: read("HybridAccountV3"), compact: read("HybridAccountCompact"), deployer: read("HybridDeployer") }) };
+      return { loader: "json", contents: JSON.stringify({ v4: read("HybridAccountV4"), v3: read("HybridAccountV3"), compact: read("HybridAccountCompact"), deployer: read("HybridDeployer") }) };
     });
   },
 };

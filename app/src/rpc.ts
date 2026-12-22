@@ -3,7 +3,7 @@ import { keccak256, toHex, type Address, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 
 export interface RpcReply { result?: unknown; error?: { code: number; message: string; data?: unknown } }
-export interface Receipt { status: Hex; blockNumber: Hex; gasUsed: Hex; contractAddress: Address | null; transactionHash: Hex }
+export interface Receipt { status: Hex; blockNumber: Hex; gasUsed: Hex; contractAddress: Address | null; transactionHash: Hex; logs?: { address: Address; topics: Hex[]; data: Hex }[] }
 
 export class Rpc {
   readonly url: string;
