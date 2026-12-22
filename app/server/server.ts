@@ -118,7 +118,7 @@ async function grant(c: Chain, to: Address, kind: unknown): Promise<unknown> {
   c.grants.push(now);
   let value = parseEther("25");
   if (kind === "fees") { // enough to create the wallet and make several payments at today's gas price
-    const need = BigInt(await c.rpc.call<Hex>("eth_gasPrice")) * (c.state.kind === "v3" ? 25_000_000n : 6_000_000n), least = parseEther("2");
+    const need = BigInt(await c.rpc.call<Hex>("eth_gasPrice")) * (c.state.kind === "v3" ? 32_000_000n : 6_000_000n), least = parseEther("2");
     value = need > least ? need : least;
   }
   const job = c.queue.then(async () => c.rpc.receipt(await c.rpc.send(sk, c.state.chainId, { to, value }))); // one at a time, so nonces never clash

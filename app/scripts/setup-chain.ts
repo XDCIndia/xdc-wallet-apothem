@@ -14,7 +14,17 @@ import type { Artifact } from "../src/wallet.ts";
 
 // The public Hardhat test key that the xOne devnets fund at genesis. Not a secret, never use it for real money.
 const DEV_KEY: Hex = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
-const V3_GAS = 16_000_000n, COMPACT_GAS = 1_400_000n;
+const V3_GAS = 22_000_000n, COMPACT_GAS = 1_400_000n; // V3 creation measured 19.4M gas on 5051/5056/5057 (2026-12-22), plus 12%
+
+/**
+ * The block from which the chain refuses classical ECDSA transactions (xOne post-quantum Stage 3/4), or null.
+ * The faucet and every wallet's fee account send ECDSA transactions, so the wallet cannot run there.
+ */
+async function ecdsaFrozenSince(rpc: Rpc): Promise<number | null> {
+  const r = await rpc.raw("eth_getPqMigrationStage", ["latest"]).catch(() => null);
+  const s = r?.result as { stageIndex?: Hex; stage3Block?: Hex } | undefined;
+  return s?.stageIndex && Number(s.stageIndex) >= 3 && s.stage3Block ? Number(s.stage3Block) : null;
+}
 
 async function feeAllowed(rpc: Rpc, chainId: number, gas: bigint): Promise<boolean> {
   // An unfunded key: the node answers "insufficient funds" when the fee is allowed, so nothing is ever sent.
@@ -72,6 +82,8 @@ async function setup(c: ChainInfo): Promise<ChainState> {
     if (s.precompile && (await rpc.call<Hex>("eth_call", [{ to: s.precompile, data: "0x00" }, "latest"])).length === 66) state.verifiers[s.name] = s.precompile;
   }
   const native = !!state.verifiers["ML-DSA-65"];
+  const frozen = await ecdsaFrozenSince(rpc);
+  if (frozen !== null) return { ...state, reason: `Since block ${frozen} this chain refuses classical (ECDSA) transactions (post-quantum Stage 3/4). Creating a wallet and paying its fee still need one, so the wallet cannot run here yet.` };
   if (await feeAllowed(rpc, c.id, V3_GAS)) state.kind = "v3";
   else if (!native) return { ...state, reason: "This chain has no built-in check for post-quantum signatures, and its fee limit is too low to check them in a contract." };
   else if (await feeAllowed(rpc, c.id, COMPACT_GAS)) state.kind = "compact";
