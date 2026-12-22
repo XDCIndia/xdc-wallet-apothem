@@ -40,14 +40,19 @@ export class Rpc {
 
   async balance(a: Address): Promise<bigint> { return BigInt(await this.call<Hex>("eth_getBalance", [a, "latest"])); }
 
-  /** Sends from a local key. Without `gas` the node's estimate plus 12% is used, up to the 2^24 limit per transaction. */
+  /**
+   * Sends from a local key. Without `gas` the node's estimate plus 12% is used, up to the block gas limit.
+   * Not 2^24: the xOne chains do not cap one transaction at 2^24 (EIP-7825), and since their gas repricing
+   * creating a full wallet needs about 19.4M gas.
+   */
   async send(sk: Hex, chainId: number, tx: { to?: Address; data?: Hex; value?: bigint; gas?: bigint }): Promise<Hex> {
     const from = privateKeyToAccount(sk);
     const body = { from: from.address, ...(tx.to ? { to: tx.to } : {}), data: tx.data ?? "0x", value: toHex(tx.value ?? 0n) };
     const [nonce, price, gas] = await Promise.all([
       this.call<Hex>("eth_getTransactionCount", [from.address, "pending"]),
       this.call<Hex>("eth_gasPrice"),
-      tx.gas ?? this.call<Hex>("eth_estimateGas", [body]).then((g) => { const x = (BigInt(g) * 112n) / 100n, max = 1n << 24n; return x > max ? max : x; }),
+      tx.gas ?? Promise.all([this.call<Hex>("eth_estimateGas", [body]), this.call<{ gasLimit: Hex }>("eth_getBlockByNumber", ["latest", false])])
+        .then(([g, b]) => { const x = (BigInt(g) * 112n) / 100n, max = BigInt(b.gasLimit); return x > max ? max : x; }),
     ]);
     const raw = await from.signTransaction({
       type: "legacy", chainId, nonce: Number(nonce), gasPrice: (BigInt(price) * 108n) / 100n, gas,
