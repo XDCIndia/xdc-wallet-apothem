@@ -1,8 +1,8 @@
 // Runs the V4 protections (daily limit, held payments, freeze, escape) on a live chain, with the page's own code.
-// usage: node scripts/check-v4.ts CHAIN_ID [http://localhost:PORT]
+// usage: node scripts/check-v4.ts CHAIN_ID [http://localhost:PORT] [--wait]
 import { readFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
-import { bytesToHex, hexToBytes, parseEther, type Address, type Hex } from "viem";
+import { bytesToHex, hexToBytes, keccak256, parseEther, type Address, type Hex } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import type { ChainState } from "../src/chains.ts";
 import { Rpc } from "../src/rpc.ts";
@@ -24,19 +24,20 @@ const makeKey = (scheme: SchemeName): { key: Key; sign: (d: Hex) => Hex } => {
   const k = SCHEMES[scheme].impl.keygen(new Uint8Array(randomBytes(SCHEMES[scheme].seedBytes)));
   return { key: { scheme, verifier: state.verifiers[scheme]!, publicKey: k.publicKey }, sign: (d) => bytesToHex(SCHEMES[scheme].impl.sign(hexToBytes(d), k.secretKey)) };
 };
+const main = (["ML-DSA-65", "ML-DSA-44", "Falcon-512", "Falcon-1024"] as SchemeName[]).find((n) => state.verifiers[n])!; // what this chain can check
 const makeSet = (): Full => {
-  const sk = generatePrivateKey(), k = makeKey("ML-DSA-65");
+  const sk = generatePrivateKey(), k = makeKey(main);
   return { owner: privateKeyToAccount(sk).address, keys: [k.key], sign: async (d) => ({ ...(await ecdsa(sk, d)), pq: [k.sign(d)] }) };
 };
 const now = (): bigint => BigInt(Math.floor(Date.now() / 1000));
-const me = makeSet(), esc = makeSet(), ice = makeKey(state.verifiers["SLH-DSA-128s"] ? "SLH-DSA-128s" : "ML-DSA-65");
+const me = makeSet(), esc = makeSet(), ice = makeKey(state.verifiers["SLH-DSA-128s"] ? "SLH-DSA-128s" : main);
 const fees = generatePrivateKey(), from = privateKeyToAccount(fees).address, to = privateKeyToAccount(generatePrivateKey()).address;
 let w = new Wallet("v4", art("HybridAccountV4"), chainId, me.owner, me.keys);
 const a = w.futureAddress(state.deployer!, 0);
 await faucet(from, "fees");
 await faucet(a, "wallet"); // money first, wallet second
 const dep = await rpc.receipt(await rpc.send(fees, chainId, { to: state.deployer!, data: w.deployWithProofData(art("HybridDeployer").abi, 0, await me.sign(w.setupDigest())) }));
-check("V4 wallet created at the address known before", dep.status === "0x1" && (await rpc.call<Hex>("eth_getCode", [a, "latest"])).length === 2 + 2 * 19086, `gas ${BigInt(dep.gasUsed)}`);
+check("V4 wallet created at the address known before", dep.status === "0x1" && (await rpc.call<Hex>("eth_getCode", [a, "latest"])).length === (art("HybridAccountV4") as Artifact & { deployedBytecode: Hex }).deployedBytecode.length, `gas ${BigInt(dep.gasUsed)}`);
 check("configId equals the page's", (await w.read<Hex>(rpc, a, "configId")) === w.config());
 if (BigInt(await rpc.call<Hex>("eth_gasPrice")) > 100_000_000_000n) await faucet(from, "fees");
 
@@ -85,7 +86,25 @@ check("recipient has exactly 5.5 XDC", (await rpc.balance(to)) === X("5.5"));
 
 const d = w.freezeSetupDigest(a, ice.key, esc), fp = Wallet.freezePayload(ice.key, esc);
 await refused("a freeze key that cannot sign is refused", w.setFreezeData(ice.key, ice.sign(fp), esc, await esc.sign(d), await auth(KIND.SET_FREEZE, fp)), "FreezeAuthFailed");
-await send("freeze key and escape keys set", w.setFreezeData(ice.key, ice.sign(d), esc, await esc.sign(d), await auth(KIND.SET_FREEZE, fp)));
+await send("freeze key and escape keys proposed", w.setFreezeData(ice.key, ice.sign(d), esc, await esc.sign(d), await auth(KIND.SET_FREEZE, fp)));
+const setup = { verifier: ice.key.verifier, keyHash: keccak256(ice.key.publicKey), escape: configHash(esc) };
+check("the page recognises the waiting set-up", (await w.read<readonly [Hex, bigint, bigint]>(rpc, a, "pendingFreeze"))[0] === Wallet.freezeWaiting(setup));
+await refused("they do not work before the one-hour wait", w.applyFreezeData(setup), "NotReady");
+await refused("the freeze key does nothing yet", w.freezeData(ice.key.publicKey, ice.sign(w.freezeDigest(a, 0n))), "NoFreezeKey");
+await send("a channel limit of 5 XDC beside the wallet's", w.setCapData(7n, X("5"), await auth(KIND.SET_CAP, Wallet.capPayload(7n, X("5")))));
+const side = { to, value: X("4") }, soon = now() + 60n;
+await refused("does not add to the wallet's limit", w.scheduleData(side, soon, await auth(KIND.SCHEDULE, Wallet.schedulePayload(side, soon), 7n)), "OverCap");
+if (!process.argv.includes("--wait")) {
+  console.log(`chain ${chainId} v4 protections: ${pass}/${total} passed. Freeze and escape need the one-hour wait: run again with --wait.`);
+  process.exit(pass === total ? 0 : 1);
+}
+console.log("waiting one hour for the freeze set-up and the higher limit");
+const wait = async (data: Hex): Promise<void> => { for (let i = 0; i < 150 && (await why(data).catch(() => "NotReady")) === "NotReady"; i++) await new Promise((f) => setTimeout(f, 30_000)); };
+await wait(w.applyCapData(DEFAULT_CHANNEL, X("50")));
+await send("the higher limit is applied after an hour", w.applyCapData(DEFAULT_CHANNEL, X("50")));
+check("and holds", (await w.read<bigint>(rpc, a, "capOf", [DEFAULT_CHANNEL])) === X("50"));
+await wait(w.applyFreezeData(setup));
+await send("freeze key and escape keys set after an hour", w.applyFreezeData(setup));
 await refused("escape is refused while not frozen", w.escapeData(esc, await esc.sign(w.rotationProofDigest(a, esc))), "NotFrozen");
 const cold = ice.sign(w.freezeDigest(a, await w.read<bigint>(rpc, a, "freezeNonce")));
 await send("the freeze key alone freezes the wallet", w.freezeData(ice.key.publicKey, cold));

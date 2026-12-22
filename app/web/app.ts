@@ -28,7 +28,13 @@ interface Saved {
   held?: { id: string; to: Address; value: string; releaseAt: number }[];
   /** v4: a looser daily limit that waits to be applied, in decimal wei ("0" removes the limit). */
   nextCap?: string;
+  /** v4: a freeze set-up that waits to be applied. */
+  nextFreeze?: { verifier: Address; keyHash: Hex; escape: Hex };
+  /** The epoch in which this browser last set the recovery keys. V3 keeps old recovery keys after a key change. */
+  recEpoch?: number;
 }
+/** v4: a proposal can be applied for 14 days once it is ready. */
+const LIFETIME = 14n * 86_400n;
 /** What "Set up emergency freeze" downloads: one file that can only freeze, one that only works on a frozen wallet. */
 interface FreezeFile { freezeFile: 1; chainId: number; account: Address; scheme: SchemeName; seed: Hex }
 interface EscapeFile { escapeFile: 1; chainId: number; account: Address; words: string; schemes: SchemeName[] }
@@ -194,15 +200,19 @@ async function refreshAdmin(force = false): Promise<void> {
   const rotAt = rot ? await w.read<bigint>(rpc, a, "pendingReadyAt") : 0n, recAt = rec ? await w.read<bigint>(rpc, a, "recoveryReadyAt") : 0n;
   const mine = !!s.next && !s.next.recovery && pc === configHash(await setOf(s.next.ecdsa, s.next.pq));
   $("applyRot").hidden = !rot || !mine;
-  (($("applyRot") as HTMLButtonElement).disabled) = busy || t < rotAt;
+  const rotLate = rot && s.kind === "v4" && t > rotAt + LIFETIME;
+  (($("applyRot") as HTMLButtonElement).disabled) = busy || t < rotAt || rotLate;
   $("cancelRot").hidden = !rot || !!s.next?.recovery;
   $("propose").hidden = rot;
-  $("changeNote").textContent = rot
+  $("changeNote").textContent = rotLate ? "A key change was not applied in time and has expired. Cancel it, then start again if you still want it." : rot
     ? `A key change is waiting. It can be applied from ${when(rotAt)}.${mine ? "" : " These are not keys this browser proposed: cancel it unless you made it elsewhere."}`
-    : "Replace every key of this wallet. The change waits one hour, and until then your current keys can cancel it. Payments signed before the change stop working after it.";
+    : "Replace every key of this wallet. The change waits one hour, and until then your current keys can cancel it. Payments signed before the change stop working after it."
+      + (s.kind === "v4" ? " Recovery and the escape file are switched off by a key change: set them up again afterwards." : "");
   const ours = !!s.next?.recovery;
   state("stChange", rot ? "Waiting" : s.pq.map((k) => k.scheme).join(", "), rot ? "on" : "");
-  state("stRecovery", rec ? (ours ? "Waiting" : "Started by someone") : rc === ZERO ? "Off" : "On", rec && !ours ? "bad" : rec || rc !== ZERO ? "on" : "");
+  // A V3 contract keeps its recovery keys when the signing keys change. Say so until they are replaced from here.
+  const oldRec = s.kind === "v3" && rc !== ZERO && (s.epoch ?? 0) > (s.recEpoch ?? 0);
+  state("stRecovery", rec ? (ours ? "Waiting" : "Started by someone") : rc === ZERO ? "Off" : oldRec ? "Check" : "On", (rec && !ours) || oldRec ? "bad" : rec || rc !== ZERO ? "on" : "");
   $("recOn").hidden = rec || ours;
   $("recOn").textContent = rc === ZERO ? "Turn on recovery" : "Replace the recovery keys";
   $("recStop").hidden = !rec || ours;
@@ -212,6 +222,7 @@ async function refreshAdmin(force = false): Promise<void> {
     ? ours ? `Your recovery is waiting. It can be finished from ${when(recAt)}, unless the wallet's current keys stop it.`
       : `Someone started a recovery of this wallet. It takes over from ${when(recAt)}. If that was not you, stop it now, then replace the recovery keys.`
     : rc === ZERO ? "Off. Without recovery, losing one key locks the wallet. With it, a second set of keys can take over after 7 days, and your current keys can stop that."
+      : oldRec ? "This wallet's signing keys were changed, but recovery keys set earlier still work: whoever has them can take the wallet after 7 days. If your old keys may have been stolen, or you did not set these recovery keys, replace them now."
       : "On. Your recovery keys can take over after a 7-day wait that your current keys can stop.";
   if (s.kind === "v4") await refreshV4(s, w);
   if (rec && !ours) say("Someone started a recovery of this wallet. Open Recovery to stop it.", true);
@@ -222,27 +233,36 @@ let frozen = false;
 /** Daily limit, freeze and held payments, read from the wallet. */
 async function refreshV4(s: Saved, w: Wallet): Promise<void> {
   const a = s.account!;
-  const [cap, left, waiting, ice, freezeKey, escapeSet] = await Promise.all([
+  const [cap, left, waiting, ice, freezeKey, escapeSet, iceNext] = await Promise.all([
     w.read<bigint>(rpc, a, "capOf", [DEFAULT_CHANNEL]), w.read<bigint>(rpc, a, "available", [0n]),
     w.read<readonly [Hex, bigint, bigint]>(rpc, a, "pendingCap", [DEFAULT_CHANNEL]), w.read<boolean>(rpc, a, "frozen"), w.read<Hex>(rpc, a, "freezeKeyHash"), w.read<Hex>(rpc, a, "escapeConfig"),
+    w.read<readonly [Hex, bigint, bigint]>(rpc, a, "pendingFreeze"),
   ]);
   frozen = ice;
   const none = cap === 0n || cap === UNLIMITED;
   const pending = waiting[0] !== ZERO && Number(waiting[2]) === (s.epoch ?? 0), mine = pending && s.nextCap !== undefined && Wallet.capWaiting(BigInt(s.nextCap)) === waiting[0];
   $("limitNote").textContent = (none ? "No limit is set. With one, a payment above it has to be held for at least an hour, so you have time to undo it."
-    : `This wallet may send ${xdc(cap)} in 24 hours. ${xdc(left)} is left now. Larger payments must be held for 65 minutes.`)
+    : `This wallet may send ${xdc(cap)} per day. ${xdc(left)} is left now, and it refills all the time, so up to twice the limit can leave within 24 hours. Larger payments must be held for 65 minutes.`)
     + (pending ? ` A ${mine ? (s.nextCap === "0" ? "removal of the limit" : `new limit of ${xdc(BigInt(s.nextCap!))}`) : "change of the limit made elsewhere"} can be applied from ${when(waiting[1])}.` : " A lower limit works at once. A higher one, or none, waits one hour.");
   state("stLimit", none ? "Off" : `${xdc(left)} left of ${xdc(cap)}`, none ? "" : "on");
-  state("stFreeze", ice ? "Frozen" : freezeKey === ZERO ? "Off" : "Ready", ice ? "bad" : freezeKey === ZERO ? "" : "on");
+  // A freeze set-up waits one hour, because an escape set can take the wallet at once.
+  const icing = iceNext[0] !== ZERO && Number(iceNext[2]) === (s.epoch ?? 0) && now() <= iceNext[1] + LIFETIME;
+  const myIce = icing && !!s.nextFreeze && Wallet.freezeWaiting(s.nextFreeze) === iceNext[0];
+  state("stFreeze", ice ? "Frozen" : icing ? "Waiting" : freezeKey === ZERO ? "Off" : "Ready", ice || (icing && !myIce) ? "bad" : icing || freezeKey !== ZERO ? "on" : "");
   $("limitOff").hidden = none || pending;
   $("limitApply").hidden = !mine;
   ($("limitApply") as HTMLButtonElement).disabled = busy || now() < waiting[1];
-  $("freezeOn").hidden = freezeKey !== ZERO || ice;
+  $("freezeOn").hidden = myIce;
+  $("freezeOn").textContent = freezeKey === ZERO && !icing ? "Set up emergency freeze" : "Make new freeze and escape files";
+  $("freezeApply").hidden = !myIce;
+  ($("freezeApply") as HTMLButtonElement).disabled = busy || now() < iceNext[1];
   const noEscape = freezeKey !== ZERO && escapeSet === ZERO;
-  $("freezeNote").textContent = ice ? `This wallet is frozen: nothing can be sent. ${noEscape ? "Its escape file was used already, so change keys and wait an hour." : "Use the escape file to move it to its new keys at once, or change keys and wait an hour."}`
+  $("freezeNote").textContent = ice ? `This wallet is frozen: nothing can be sent. ${noEscape ? "It has no working escape file, so change keys and wait an hour. If the freeze file itself was stolen, make new files first and apply them, then change keys." : "Use the escape file to move it to its new keys at once, or change keys and wait an hour."}`
     : freezeKey === ZERO ? "Off. This makes two files. The freeze file can stop all payments with one signature and can do nothing else. The escape file then moves the frozen wallet to new keys. Keep them in two different places: whoever has both can take the wallet."
-      : noEscape ? "On. The freeze file still stops all payments. The escape file was used already, so a frozen wallet leaves that state only by a key change, which waits an hour."
+      : noEscape ? "On, but without an escape file: it was used, or the keys were changed. A frozen wallet then leaves that state only by a key change, which waits an hour. Make new files to have both again."
       : "On. If you think your keys were stolen, open your freeze file here to stop all payments.";
+  if (icing) $("freezeNote").textContent += myIce ? ` New files are waiting: they start to work when you apply them, from ${when(iceNext[1])}.`
+    : ` Someone proposed another freeze set-up, which can be applied from ${when(iceNext[1])}. If that was not you, your keys may be stolen: change keys now.`;
   if (ice) say("This wallet is frozen. Open Emergency freeze to continue.", true);
   // Forget held payments that someone else released, or that a key change made void.
   if (s.held?.length) {
@@ -486,14 +506,14 @@ async function setLimit(cap: bigint): Promise<void> {
   say("Signing the limit with every key");
   await admin(s, w, w.setCapData(DEFAULT_CHANNEL, cap, await adminAuth(w, s, KIND.SET_CAP, Wallet.capPayload(DEFAULT_CHANNEL, cap))), atOnce ? `Daily limit set to ${xdc(cap)}` : "Limit change started");
   if (atOnce) { delete s.nextCap; store(); }
-  say(atOnce ? `This wallet now sends at most ${xdc(cap)} in 24 hours.` : "The change waits one hour. Then open Daily limit and apply it.");
+  say(atOnce ? `The daily limit is now ${xdc(cap)}.` : "The change waits one hour. Then open Daily limit and apply it.");
 }
 async function applyLimit(): Promise<void> {
   const s = saved!, w = await walletOf(s), cap = BigInt(s.nextCap!);
   await admin(s, w, w.applyCapData(DEFAULT_CHANNEL, cap), cap ? `Daily limit set to ${xdc(cap)}` : "Daily limit removed");
   delete s.nextCap;
   store();
-  say(cap ? `This wallet now sends at most ${xdc(cap)} in 24 hours.` : "The daily limit is removed.");
+  say(cap ? `The daily limit is now ${xdc(cap)}.` : "The daily limit is removed.");
 }
 
 async function freezeOn(): Promise<void> {
@@ -509,8 +529,17 @@ async function freezeOn(): Promise<void> {
   say("Signing with your keys, the freeze key and the escape keys. This can take a while.");
   const d = w.freezeSetupDigest(a, key, esc);
   const keySig = bytesToHex((await ask(scheme, seed, d)).sig!), proof = await signAll(ek.ecdsa, ek.pq, d);
-  await admin(s, w, w.setFreezeData(key, keySig, esc, proof, await adminAuth(w, s, KIND.SET_FREEZE, Wallet.freezePayload(key, esc))), "Emergency freeze set up");
-  say("Emergency freeze is on. Move the FREEZE and ESCAPE files off this computer, to two different places.");
+  await admin(s, w, w.setFreezeData(key, keySig, esc, proof, await adminAuth(w, s, KIND.SET_FREEZE, Wallet.freezePayload(key, esc))), "Emergency freeze proposed");
+  s.nextFreeze = { verifier: key.verifier, keyHash: keccak256(key.publicKey), escape: configHash(esc) };
+  store();
+  say("Almost done: the freeze starts to work after a one-hour wait, when you press Apply here. Move the FREEZE and ESCAPE files off this computer, to two different places.");
+}
+async function freezeApply(): Promise<void> {
+  const s = saved!, w = await walletOf(s);
+  await admin(s, w, w.applyFreezeData(s.nextFreeze!), "Emergency freeze set up");
+  delete s.nextFreeze;
+  store();
+  say("Emergency freeze is on. Files made earlier no longer work.");
 }
 /** Freezes the wallet a freeze file is for. Works in any browser: it needs none of the wallet's own keys. */
 async function useFreeze(f: FreezeFile): Promise<void> {
@@ -536,7 +565,7 @@ async function useEscape(f: EscapeFile): Promise<void> {
   saved = s;
   store();
   render();
-  say("The wallet is safe on its new keys, and the old keys no longer work. Download a new backup. Your freeze file still works; the escape file is used up.");
+  say("The wallet is safe on its new keys, and the old keys no longer work. Download a new backup. Your freeze file still works. The escape file is used up and recovery is off: set both up again.");
 }
 
 // ----------------------------------------------------- key changes and recovery
@@ -574,9 +603,13 @@ async function applyRotation(): Promise<void> {
   await admin(s, w, w.applyRotationData(await setOf(n.ecdsa, n.pq)), "New keys applied");
   Object.assign(s, { ecdsa: n.ecdsa, pq: n.pq, generation: n.generation, epoch: Number(await w.read<bigint>(rpc, s.account!, "epoch")) });
   delete s.next;
+  delete s.nextFreeze;
   store();
   render();
-  say("The new keys are now the wallet's keys. Download a new backup file.");
+  const oldRecovery = s.kind === "v3" && (await w.read<Hex>(rpc, s.account!, "recoveryConfig")) !== ZERO;
+  say(oldRecovery ? "The new keys are now the wallet's keys. Your earlier recovery keys STILL work: if the old keys may have been stolen, open Recovery and replace them. Download a new backup file."
+    : s.kind === "v4" ? "The new keys are now the wallet's keys. Recovery and the escape file are off now: set them up again. Download a new backup file."
+    : "The new keys are now the wallet's keys. Download a new backup file.", oldRecovery);
 }
 async function cancelRotation(): Promise<void> {
   const s = saved!, w = await walletOf(s);
@@ -602,6 +635,8 @@ async function recoveryOn(): Promise<void> {
   const a = await adminAuth(w, s, KIND.SET_RECOVERY, Wallet.recoveryPayload(rec, MIN_RECOVERY_DELAY));
   const proof = await signAll(keys.ecdsa, keys.pq, w.recoveryProofDigest(s.account!, rec, MIN_RECOVERY_DELAY));
   await admin(s, w, w.setRecoveryData(rec, MIN_RECOVERY_DELAY, a, proof), "Recovery turned on");
+  s.recEpoch = s.epoch ?? 0;
+  store();
   say(`Recovery is on. Keep the downloaded recovery file away from this browser. Its words: ${kit.words}`);
 }
 async function recoveryStop(): Promise<void> {
@@ -776,6 +811,7 @@ $("limitForm").onsubmit = (e) => {
 $("limitOff").onclick = () => void guarded(() => setLimit(0n));
 $("limitApply").onclick = () => void guarded(applyLimit);
 $("freezeOn").onclick = () => void guarded(freezeOn);
+$("freezeApply").onclick = () => void guarded(freezeApply);
 $("shut").onclick = () => { $("card").hidden = true; };
 for (const r of document.querySelectorAll<HTMLInputElement>("[name=set]")) {
   r.onchange = () => {

@@ -97,7 +97,7 @@
         <summary>Daily limit<i id="stLimit"></i></summary>
         <p id="limitNote"></p>
         <form id="limitForm" novalidate>
-          <label for="limitXdc">Most this wallet may send in 24 hours</label>
+          <label for="limitXdc">Daily limit</label>
           <div class="unit"><input id="limitXdc" inputmode="decimal" autocomplete="off" value="100"><span>XDC</span><button class="small">Set limit</button></div>
         </form>
         <button id="limitOff" class="small" hidden>Remove the limit</button>
@@ -107,6 +107,7 @@
         <summary>Emergency freeze<i id="stFreeze"></i></summary>
         <p id="freezeNote"></p>
         <button id="freezeOn" class="small">Set up emergency freeze</button>
+        <button id="freezeApply" class="small" hidden>Apply the emergency freeze</button>
         <button id="freezeUse" class="small">Use a freeze or escape file</button>
       </details>
       <details id="recovery" hidden>

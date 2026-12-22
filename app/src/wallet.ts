@@ -30,6 +30,8 @@ const FREEZE_DOMAIN = sha256(stringToHex("XDC-HybridAccount-v4-freeze"));
 export const DEFAULT_CHANNEL = (1n << 192n) - 1n;
 export const UNLIMITED = (1n << 256n) - 1n;
 export const ROTATION_DELAY = 3600n;
+/** A freeze set-up as the contract stores it: the freeze key's verifier and hash, and the escape set's configHash. */
+export interface FreezeSetup { verifier: Address; keyHash: Hex; escape: Hex }
 export const MIN_RECOVERY_DELAY = 7n * 24n * 3600n;
 export const NO_ENTRY_POINT: Address = "0x0000000000000000000000000000000000000000";
 const ZERO32: Hex = `0x${"00".repeat(32)}`;
@@ -199,7 +201,9 @@ export class Wallet {
   setFreezeData(key: Key, keySig: Hex, escape: KeySet, escapeProof: Sigs, a: Auth): Hex {
     return this.call("setFreeze", [key.verifier, bytesToHex(key.publicKey), keySig, escape.owner, signersOf(escape.keys), tupleOf(escape.keys, escapeProof), this.auth(a)]);
   }
-  applyFreezeData(key: Key, escape: KeySet): Hex { return this.call("applyFreeze", [key.verifier, keccak256(key.publicKey), configHash(escape)]); }
+  applyFreezeData(f: FreezeSetup): Hex { return this.call("applyFreeze", [f.verifier, f.keyHash, f.escape]); }
+  /** What `pendingFreeze.what` holds while this set-up waits. */
+  static freezeWaiting(f: FreezeSetup): Hex { return sha256(encodeAbiParameters([{ type: "address" }, { type: "bytes32" }, { type: "bytes32" }], [f.verifier, f.keyHash, f.escape])); }
   /** The one thing the freeze key signs. `nonce` is freezeNonce: a freeze signature works once. */
   freezeDigest(account: Address, nonce: bigint): Hex {
     return sha256(encodeAbiParameters([{ type: "bytes32" }, { type: "uint256" }, { type: "address" }, { type: "uint64" }], [FREEZE_DOMAIN, BigInt(this.chainId), account, nonce]));

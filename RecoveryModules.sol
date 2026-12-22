@@ -5,7 +5,8 @@ import {Signer, Sigs, HybridAuth, BadSignerSet} from "./HybridAuth.sol";
 
 /// What a recovery module needs from HybridAccountV4.
 interface IRecoverable {
-    function proposeRecoveryFromModule(address newOwner, Signer[] calldata next, Sigs calldata proof) external;
+    function proposeRecoveryFromModule(address newOwner, Signer[] calldata next, Sigs calldata proof, bool ifInactive)
+        external;
     function lastActive() external view returns (uint256);
 }
 
@@ -92,7 +93,7 @@ contract GuardianRecovery {
         }
         ++nonce[account];
         emit RecoveryRequested(account, newConfig);
-        IRecoverable(account).proposeRecoveryFromModule(newOwner, next, proof);
+        IRecoverable(account).proposeRecoveryFromModule(newOwner, next, proof, false);
     }
 
     function _distinct(Guardian calldata a, Guardian calldata b) private pure {
@@ -109,7 +110,7 @@ contract GuardianRecovery {
 /// @notice A dead-man switch: once a HybridAccountV4 has had no authorised action for
 ///         `inactivity` seconds, its pre-set heir set (ECDSA AND post-quantum) may PROPOSE a
 ///         recovery. The account still waits at least 7 days and its current set can cancel
-///         it; any authorised action also restarts the inactivity clock. UNAUDITED.
+///         it; any authorised action also voids the claim and restarts the clock. UNAUDITED.
 contract InheritanceRecovery {
     bytes32 private constant DOMAIN = sha256("XDC-InheritanceRecovery-v1");
     uint256 public constant MIN_INACTIVITY = 30 days;
@@ -162,6 +163,6 @@ contract InheritanceRecovery {
         HybridAuth.verifyAll(heirOwner, heirSet, claimDigest(account, newConfig, deadline), approval);
         ++nonce[account];
         emit InheritanceClaimed(account, newConfig);
-        IRecoverable(account).proposeRecoveryFromModule(newOwner, next, proof);
+        IRecoverable(account).proposeRecoveryFromModule(newOwner, next, proof, true);
     }
 }

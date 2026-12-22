@@ -166,6 +166,8 @@ ecfg = a.functions.configHash(esc.owner, esc.signers).call()
 d = a.functions.freezeSetupDigest(VSLH, Web3.keccak(fk.pk), ecfg).call()
 what = sha(encode(["address", "bytes32", "bytes32"], [VSLH, Web3.keccak(fk.pk), ecfg]))
 run(a.functions.setFreeze(VSLH, fk.pk, fk.sign(d), esc.owner, esc.signers, esc.sigs(d), auth(a, ks, SET_FREEZE, what, 96)).build_transaction({"from": me, "gas": 2 * 10**7}))
+w3.provider.ethereum_tester.time_travel(w3.eth.get_block("latest")["timestamp"] + a.functions.rotationDelay().call() + 1)
+run(a.functions.applyFreeze(VSLH, Web3.keccak(fk.pk), ecfg).build_transaction({"from": me, "gas": 10**7}))
 run(a.functions.freeze(fk.pk, fk.sign(a.functions.freezeDigest().call())).build_transaction({"from": stranger, "gas": 10**7}), stranger)
 check("frozen: the account refuses every operation (AA24)", "AA24" in simulate(userop(a, ks, [(sink.address, 1, b"")])))
 

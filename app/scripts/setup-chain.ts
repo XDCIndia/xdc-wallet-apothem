@@ -5,7 +5,7 @@
 // page tells users with saved wallets.
 // Safe to repeat. usage: node scripts/setup-chain.ts all | CHAIN_ID [RPC_URL]
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { concatHex, encodeAbiParameters, parseEther, formatEther, toHex, type Address, type Hex } from "viem";
+import { concatHex, encodeAbiParameters, parseEther, formatEther, size, toHex, type Address, type Hex } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { CHAINS, type ChainInfo, type ChainState } from "../src/chains.ts";
 import { Rpc } from "../src/rpc.ts";
@@ -38,7 +38,9 @@ async function feeAllowed(rpc: Rpc, chainId: number, gas: bigint): Promise<boole
 
 /** Falcon signatures whose wallet can be created inside one block. Code storage is far dearer on some chains. */
 async function falconFits(rpc: Rpc, from: Address): Promise<string[]> {
-  const code = BigInt(await rpc.call<Hex>("eth_estimateGas", [{ from, data: "0x614a8e6000f3" }])); // creates 19,086 bytes, the size of V4 (app build)
+  const v4 = JSON.parse(readFileSync("out/HybridAccountV4.json", "utf8")) as { deployedBytecode: Hex };
+  const bytes = toHex(size(v4.deployedBytecode), { size: 2 }).slice(2);
+  const code = BigInt(await rpc.call<Hex>("eth_estimateGas", [{ from, data: `0x61${bytes}6000f3` }])); // creates as many bytes as V4 has
   const limit = BigInt((await rpc.call<{ gasLimit: Hex }>("eth_getBlockByNumber", ["latest", false])).gasLimit);
   return ([["Falcon-512", 3_500_000n], ["Falcon-1024", 6_600_000n]] as const).filter(([, check]) => code + check < (limit * 4n) / 5n).map(([n]) => n);
 }

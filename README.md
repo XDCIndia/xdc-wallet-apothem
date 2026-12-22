@@ -112,24 +112,33 @@ Without it, one lost key or one broken verifier locks the funds for good. `setRe
 
 `HybridAccountV4.sol` is V3 with four optional protections, all off until every key turns them on.
 The payment rule does not change: **the ECDSA key AND every post-quantum key sign everything that
-moves funds.** `python test_v4.py` (118 checks), `AA_DIR=aa OZ_DIR=oz python test_paymaster.py` (15).
+moves funds.** `python test_v4.py` (120 checks), `python test_v4_audit.py`
+(48, one group per finding of the 2026-12-22 audit), `AA_DIR=aa OZ_DIR=oz python test_paymaster.py` (15).
 
-- **Spending caps.** Per 24 hours, per channel or one default shared by all channels without their own.
-  The allowance refills continuously (no midnight reset). Only value the wallet sends counts; a call with
+- **Spending caps.** One default cap that every payment is charged to, and optional extra caps per channel
+  that never add to it. The allowance refills continuously at the cap per 24 hours, so a full allowance plus
+  a day of refill (**up to twice the cap**) can leave within 24 hours. ERC-4337 gas counts too. A call with
   data (token transfer, approval, any contract call) cannot be valued, so on a capped channel it must be
   scheduled. Tightening is immediate, loosening waits the rotation delay. While a default cap is set,
   ERC-1271 answers no, because a signed permit would bypass the cap.
 - **Send with undo.** `schedule` holds signed calls until a release time; until then every key can cancel
   them, afterwards anyone can release them. Over the cap, the release must be at least the rotation delay
   ahead. A change of signer set voids everything the old set scheduled.
+- **Changing keys turns recovery off.** Every change of signer set removes the recovery set, the recovery
+  modules and the escape set, because whoever held the old keys may have chosen them. Set them up again
+  with the new keys. (V3 keeps its recovery set after a rotation: replace it by hand.)
+- **Limits on waiting.** The rotation delay is 1 hour to 30 days. A proposal that is not applied within
+  14 days of being ready expires.
 - **Freeze key.** An extra key, meant to be SLH-DSA and kept apart. One signature freezes payments,
   releases, ERC-4337 and ERC-1271. It cannot unfreeze, rotate or move anything. A frozen wallet leaves that
   state only by `escape` (at once, to the set pre-committed by hash when the freeze key was set, which must
   prove its keys) or by a normal rotation or recovery (every key and the full delay). Freezing does not
-  touch payment sequences.
+  touch payment sequences. Setting or replacing the freeze key and escape set always waits the rotation
+  delay, also the first time, and works while frozen, so a leaked freeze key can be replaced.
 - **Recovery modules.** `GuardianRecovery` (k of n guardians, each a full ECDSA + post-quantum set, no key
   in two guardians) and `InheritanceRecovery` (after N >= 30 idle days a pre-set heir set). They only
   *propose*: the wallet still waits at least 7 days and the current keys can cancel.
+  Any action of the owner after an inheritance claim voids that claim.
 
 Also on this branch: `PQSafeModule.sol` (the same AND rule as a Safe module: set up once by the Safe, then
 changed only by every current key plus a delay, CALL only; the Safe also needs a guard or retired owner

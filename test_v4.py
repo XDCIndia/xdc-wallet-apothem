@@ -225,7 +225,10 @@ refused("an escape set that cannot sign is refused", set_freeze(A, ks, fk, esc, 
 refused("pitfall 4: setting it needs every key (ECDSA alone refused)",
         A.functions.setFreeze(VSLH, fk.pk, fsig0, esc.owner, esc.signers, esc.sigs(d0),
                               (96, 2**40, (*auth(A, ks, SET_FREEZE, Z, 96)[2][:3], []))), "WrongSignatureCount")
-check("first freeze key: immediate", send(set_freeze(A, ks, fk, esc, sig=fsig0, eproof=esc.sigs(d0)))["status"] == 1 and A.functions.freezeKeyHash().call() == Web3.keccak(fk.pk))
+send(set_freeze(A, ks, fk, esc, sig=fsig0, eproof=esc.sigs(d0)))
+check("first freeze key: also waits the delay", A.functions.freezeKeyHash().call() == Z)
+later(DELAY + 1); send(A.functions.applyFreeze(VSLH, Web3.keccak(fk.pk), esc_hash))
+check("then it is set", A.functions.freezeKeyHash().call() == Web3.keccak(fk.pk))
 signed_before = pay(A, ks, channel=5)
 check("control: a payment signed before the freeze is valid", why(signed_before) is None)
 seq_before = [A.functions.sequences(c).call() for c in (0, 5)]
@@ -258,6 +261,7 @@ check("changing an existing freeze set-up waits the delay", rc["status"] == 1 an
 ks = new_set(); A = account(ks); d0 = A.functions.freezeSetupDigest(VSLH, Web3.keccak(fk.pk), cfg(A, esc)).call()
 send(A.functions.setFreeze(VSLH, fk.pk, fk.sign(d0), esc.owner, esc.signers, esc.sigs(d0),
                            auth(A, ks, SET_FREEZE, sha(encode(["address", "bytes32", "bytes32"], [VSLH, Web3.keccak(fk.pk), cfg(A, esc)])), 96)))
+later(DELAY + 1); send(A.functions.applyFreeze(VSLH, Web3.keccak(fk.pk), cfg(A, esc)))
 send(A.functions.freeze(fk.pk, fk.sign(A.functions.freezeDigest().call())))
 nk = new_set()
 check("frozen: a rotation to another set still works with every key...", send(rotate(A, ks, nk))["status"] == 1)
@@ -352,7 +356,8 @@ check("owner veto: the current set cancels it", send(veto(A, ks))["status"] == 1
 send(g_recover(A, [1, 2], heir))
 nk = new_set(); send(rotate(A, ks, nk)); later(DELAY + 1); send(A.functions.applyRotation(nk.owner, nk.signers))
 check("pitfall 7: the veto key changes with the set: a rotation drops the pending recovery", A.functions.pendingRecovery().call() == Z)
-send(g_recover(A, [1, 2], heir))
+refused("and turns the guardians' module off", g_recover(A, [1, 2], heir), "NotRecoveryModule")
+send(set_module(A, nk, GR.address)); send(g_recover(A, [1, 2], heir))
 refused("pitfall 7: the old set can no longer veto", veto(A, ks), "ClassicalAuthFailed")
 check("the new set can", why(veto(A, nk)) is None)
 refused("finishing early is refused", A.functions.applyRecovery(heir.owner, heir.signers), "RecoveryNotReady")
