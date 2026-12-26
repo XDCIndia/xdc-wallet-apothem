@@ -724,10 +724,15 @@ async function fetchBlock(n: number): Promise<{ info: BlockInfo; of?: number; ce
   const b = await rpc.call<RawBlock>("eth_getBlockByNumber", [tag(n), false]);
   const info = { number: n, hash: b.hash, miner: b.miner, txs: b.transactions.length, gasUsed: Number(b.gasUsed), time: Number(b.timestamp) };
   try {
-    // extraData = 0x02 || rlp([round, [[hash, round, number], [votes], gap], ...])
+    // extraData = 0x02 || rlp([round, [[hash, round, number], [votes], gap, signers, digest], ...])
+    // Chains with layered leanXMSS votes (20236) leave [votes] empty: `signers` has one bit for each validator that signed.
     if (sliceHex(b.extraData, 0, 1) !== "0x02") return { info };
-    const [, qc] = fromRlp(sliceHex(b.extraData, 1), "hex") as unknown as [Hex, [[Hex, Hex, Hex], Hex[], Hex]];
-    const votes = qc[1];
+    const [, qc] = fromRlp(sliceHex(b.extraData, 1), "hex") as unknown as [Hex, [[Hex, Hex, Hex], Hex[], Hex, Hex?, Hex?]];
+    const votes = qc[1], signers = qc[3], digest = qc[4];
+    if (!votes.length && signers && digest) {
+      const signed = BigInt(signers).toString(2).replaceAll("0", "").length;
+      return { info, of: Number(qc[0][2]), cert: { signed, total, type: "layered leanXMSS", bytes: size(digest), digest: true } };
+    }
     return { info, of: Number(qc[0][2]), cert: { signed: votes.length, total, type: VOTES[size(votes[0]!)] ?? "", bytes: size(b.extraData) } };
   } catch { return { info }; } // an older or unknown header format: show the block without votes
 }
@@ -772,7 +777,7 @@ async function showBlock(n: number): Promise<void> {
   const list: [string, string][] = [
     ["Time", new Date(b.time * 1000).toLocaleTimeString()], ["Made by", short(b.miner)], ["Hash", short(b.hash)],
     ["Transactions", String(b.txs)], ["Gas used", num(b.gasUsed)],
-    ["Certificate", c ? `${c.signed}${c.total ? ` of ${c.total}` : ""} validators signed${c.type ? ` with ${c.type}` : ""}. It takes ${num(c.bytes)} bytes in the next block.` : "Not in yet. The next block carries it."],
+    ["Certificate", c ? `${c.signed}${c.total ? ` of ${c.total}` : ""} validators signed${c.type ? ` with ${c.type}` : ""}. ${c.digest ? `The next block's header keeps a ${num(c.bytes)}-byte digest of the votes.` : `It takes ${num(c.bytes)} bytes in the next block.`}` : "Not in yet. The next block carries it."],
   ];
   $("cardb").replaceChildren(...list.flatMap(([k, v]) => {
     const dt = document.createElement("dt"), dd = document.createElement("dd");
@@ -940,7 +945,9 @@ async function start(): Promise<void> {
   if (wanted && Number(wanted) !== chainId) say(`This app does not know chain ${wanted.slice(0, 20)}. It shows chain ${chainId} instead.`, true);
   // Not every chain offers this method, and some take a minute to say so. The page does not wait for it:
   // without it, it shows how many signed, not out of how many.
-  void rpc.call<{ masternodes?: unknown[] } | null>("XDPoS_getV2BlockByNumber", ["latest"]).then((v) => { total = v?.masternodes?.length ?? 0; }, () => undefined);
+  void rpc.call<{ masternodes?: unknown[] } | null>("XDPoS_getV2BlockByNumber", ["latest"]).then(async (v) => {
+    total = v?.masternodes?.length ?? (await rpc.call<{ MasternodesLen?: number } | null>("XDPoS_getMasternodesByNumber", ["latest"]))?.MasternodesLen ?? 0;
+  }).catch(() => undefined);
   void follow();
   const options = rotationSets();
   $<HTMLSelectElement>("rotset").replaceChildren(...options.map((o) => new Option(`ECDSA and ${o.replace(",", " and ")}`, o)));
