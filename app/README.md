@@ -90,7 +90,7 @@ first wallet.
 
 ## Limits
 
-- Every visitor from another machine gets 15 requests a second, 2 heavy ones, and 12 faucet payments an hour.
+- Every visitor from another machine gets 30 requests a second, 8 heavy ones, and 12 faucet payments an hour.
 
 - Keys sit unencrypted in the browser, and the key backup file is plain text.
 - All keys are required. Recovery is off until you turn it on (Recovery, 7-day wait your current keys can
