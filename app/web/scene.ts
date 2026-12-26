@@ -5,7 +5,8 @@ import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.j
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 
 export interface BlockInfo { number: number; hash: string; miner: string; txs: number; gasUsed: number; time: number }
-export interface Cert { signed: number; total: number; type: string; bytes: number }
+/** `digest`: the header holds only a digest of the votes and who signed, not the votes. */
+export interface Cert { signed: number; total: number; type: string; bytes: number; digest?: boolean }
 export interface Flight { signed(i: number): void; pass(block: number): Promise<void>; stop(at: number): Promise<void>; abort(): void }
 
 const SKY = 0x8fd3ff, PINK = 0xff5c8a, SIZE = 1.5, KEEP = 26;
