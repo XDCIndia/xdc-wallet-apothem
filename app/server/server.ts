@@ -17,7 +17,7 @@ import { Rpc } from "../src/rpc.ts";
 const port = Number(process.argv[2] ?? 20221);
 const ALLOWED = new Set([
   "eth_chainId", "eth_blockNumber", "eth_gasPrice", "eth_getBalance", "eth_getCode", "eth_getStorageAt", "eth_call", "eth_estimateGas",
-  "eth_getTransactionCount", "eth_getTransactionReceipt", "eth_getBlockByNumber", "eth_sendRawTransaction", "XDPoS_getV2BlockByNumber",
+  "eth_getTransactionCount", "eth_getTransactionReceipt", "eth_getBlockByNumber", "eth_sendRawTransaction", "XDPoS_getV2BlockByNumber", "XDPoS_getMasternodesByNumber",
 ]);
 const TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css", ".woff2": "font/woff2", ".json": "application/json", ".svg": "image/svg+xml",

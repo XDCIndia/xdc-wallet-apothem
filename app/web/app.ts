@@ -945,7 +945,9 @@ async function start(): Promise<void> {
   if (wanted && Number(wanted) !== chainId) say(`This app does not know chain ${wanted.slice(0, 20)}. It shows chain ${chainId} instead.`, true);
   // Not every chain offers this method, and some take a minute to say so. The page does not wait for it:
   // without it, it shows how many signed, not out of how many.
-  void rpc.call<{ masternodes?: unknown[] } | null>("XDPoS_getV2BlockByNumber", ["latest"]).then((v) => { total = v?.masternodes?.length ?? 0; }, () => undefined);
+  void rpc.call<{ masternodes?: unknown[] } | null>("XDPoS_getV2BlockByNumber", ["latest"]).then(async (v) => {
+    total = v?.masternodes?.length ?? (await rpc.call<{ MasternodesLen?: number } | null>("XDPoS_getMasternodesByNumber", ["latest"]))?.MasternodesLen ?? 0;
+  }).catch(() => undefined);
   void follow();
   const options = rotationSets();
   $<HTMLSelectElement>("rotset").replaceChildren(...options.map((o) => new Option(`ECDSA and ${o.replace(",", " and ")}`, o)));
