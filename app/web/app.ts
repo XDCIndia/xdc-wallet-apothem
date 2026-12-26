@@ -10,6 +10,7 @@ import { xdcForm } from "../src/address.ts";
 import { ChainScene, type BlockInfo, type Cert } from "./scene.ts";
 import type { Done, Job } from "./signer.worker.ts";
 import artifacts from "virtual:wallet";
+import qrcode from "qrcode-generator";
 
 type PQ = { scheme: SchemeName; seed: Hex; verifier: Address }[];
 interface Saved {
@@ -40,7 +41,11 @@ interface FreezeFile { freezeFile: 1; chainId: number; account: Address; scheme:
 interface EscapeFile { escapeFile: 1; chainId: number; account: Address; words: string; schemes: SchemeName[] }
 /** What "Turn on recovery" downloads. Keep it apart from the wallet backup. */
 interface RecoveryKit { recoveryKit: 1; chainId: number; account: Address; words: string; schemes: SchemeName[]; verifiers: Address[]; kind?: "v3" | "v4" }
-interface Row { text: string; ok: boolean; note: string; block?: number }
+interface Row {
+  text: string; ok: boolean; note: string; block?: number;
+  /** Since the panel redesign: when it happened, what it was, and for payments the amount and the other side. */
+  at?: number; kind?: "out" | "in" | "attack"; amount?: string; to?: Address;
+}
 
 const $ = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
 const arts = artifacts as unknown as Record<Kind | "deployer", Artifact>;
@@ -54,6 +59,7 @@ const chosen = (): SchemeName[] => document.querySelector<HTMLInputElement>("[na
 
 let chain: ChainState;
 let chainId = 0;
+let chains: ChainState[] = [];
 let rpc: Rpc;
 let saved: Saved | undefined;
 let balance = 0n;
@@ -103,41 +109,157 @@ function parseSaved(text: string): Saved {
 
 // ---------------------------------------------------------------------- ui
 const scene = new ChainScene($("gl"), $("gates"));
+let fade: ReturnType<typeof setTimeout> | undefined;
 function say(text: string, bad = false): void {
   $("status").textContent = text;
-  $("status").classList.toggle("bad", bad);
-  if (bad || busy) $("status").scrollIntoView({ block: "nearest" }); // on a phone the message can be below the screen
+  $("toast").hidden = !text;
+  if (chain) $("foot").hidden = !!text || !!panel; // they share the bottom of the column
+  clearTimeout(fade);
+  if (text && !bad && !busy && text.length < 90) fade = setTimeout(() => say(""), 8000);
+  $("toast").classList.toggle("bad", bad);
 }
 function log(r: Row): void {
-  rows = [r, ...rows].slice(0, 20);
+  rows = [{ at: Date.now(), ...r }, ...rows].slice(0, 20);
   try { localStorage.setItem(`${slot()}-log`, JSON.stringify(rows)); } catch { /* the list is only a convenience */ }
   renderLog();
 }
+/** An icon from the sprite in index.html. */
+function icon(name: string): SVGSVGElement {
+  const ns = "http://www.w3.org/2000/svg", svg = document.createElementNS(ns, "svg"), use = document.createElementNS(ns, "use");
+  use.setAttribute("href", `#i-${name}`);
+  svg.append(use);
+  return svg;
+}
+function el<K extends keyof HTMLElementTagNameMap>(name: K, className = "", ...inside: (Node | string)[]): HTMLElementTagNameMap[K] {
+  const e = document.createElement(name);
+  if (className) e.className = className;
+  e.append(...inside);
+  return e;
+}
+/** A list row: icon, title with a line below it, and something at the end. */
+function row(name: string, look: string, title: string, sub: string, end?: Node): HTMLButtonElement {
+  const b = el("button", "row", el("span", `disc ${look}`, icon(name)), el("span", "", el("b", "", title), el("small", "", sub)), ...(end ? [end] : []));
+  b.type = "button";
+  b.dataset.nav = "";
+  return b;
+}
+const pairs = (list: [string, string][]): HTMLElement[] => list.flatMap(([k, v]) => [el("dt", "", k), el("dd", "", v)]);
+
 let allRows = false;
 function renderLog(): void {
-  $("log").hidden = !rows.length;
-  $("more").hidden = rows.length <= 3;
+  $("nothing").hidden = rows.length > 0 || !!saved?.held?.length;
+  $("more").hidden = rows.length <= 6;
   $("more").textContent = allRows ? "Show less" : `Show all ${rows.length}`;
-  $("rows").replaceChildren(...(allRows ? rows : rows.slice(0, 3)).map((x) => {
-    const li = document.createElement("li"), t = document.createElement("span"), n = document.createElement("small");
-    t.textContent = x.text;
-    if (!x.ok) t.className = "no";
-    n.textContent = x.note;
-    li.append(t);
-    if (x.block) {
-      const b = document.createElement("button"), at = x.block;
-      b.className = "text";
-      b.textContent = `Block ${at}`;
-      b.onclick = () => void showBlock(at);
-      li.append(b);
-    }
-    li.append(n);
-    return li;
+  let day = "";
+  $("rows").replaceChildren(...(allRows ? rows : rows.slice(0, 6)).flatMap((x) => {
+    const out: HTMLElement[] = [], d = x.at ? new Date(x.at).toLocaleDateString(undefined, { day: "numeric", month: "long", year: "numeric" }) : "Earlier";
+    if (d !== day) out.push(el("li", "day", day = d));
+    const attack = x.kind === "attack" || /^(Theft|Attack)/.test(x.text), paid = x.kind === "out" || /^Sent/.test(x.text), got = x.kind === "in" || /^Received/.test(x.text);
+    const b = row(attack ? "attack" : !x.ok ? "close" : paid ? "send" : got ? "receive" : "shield", attack || !x.ok ? "pink" : "",
+      x.amount && paid ? "Sent" : x.amount && got ? "Received" : x.text, x.to && paid ? `To ${short(x.to)}` : x.block ? `Block ${num(x.block)}` : x.note,
+      x.amount ? el("span", "end", el("b", "", x.amount)) : undefined);
+    b.onclick = () => showRow(x);
+    out.push(el("li", "", b));
+    return out;
   }));
 }
+function showRow(x: Row): void {
+  const list: [string, string][] = [["Status", x.ok ? "Confirmed" : "Refused"]];
+  if (x.to) list.push(["To", x.to]);
+  if (x.at) list.push(["Time", new Date(x.at).toLocaleString()]);
+  if (x.block) list.push(["Block", num(x.block)]);
+  list.push(["Details", x.note]);
+  const inside: Node[] = [el("dl", "", ...pairs(list))];
+  if (x.block) {
+    const b = el("button", "main", "Show the block"), at = x.block;
+    b.style.marginTop = "20px";
+    b.onclick = () => { sheet().close(); void showBlock(at).catch((e) => say(message(e), true)); };
+    inside.push(b);
+  }
+  openSheet(x.text, ...inside);
+}
+
+// ------------------------------------------------------------------ panels
+const sheet = (): HTMLDialogElement => $<HTMLDialogElement>("sheet");
+function openSheet(title: string, ...inside: Node[]): void {
+  $("sheetT").textContent = title;
+  $("sheetB").replaceChildren(...inside);
+  if (!sheet().open) sheet().showModal();
+}
+/** Panels opened from another one: their title and where the back arrow leads. */
+const PANELS = {
+  import: ["Restore a wallet", ""], send: ["Send", ""], confirm: ["Review", "send"], receive: ["Receive", ""], limit: ["Daily limit", ""], freeze: ["Emergency freeze", ""],
+  recovery: ["Recovery", ""], change: ["Change keys", ""], backup: ["Backup", ""], words: ["Backup words", "backup"], test: ["Security test", ""],
+} as const;
+type Panel = keyof typeof PANELS;
+let panel: Panel | "" = "";
+/** Keeps the create panel in place until a wallet being made is finished. */
+let creating = false;
+const root = (): string => (!chain.kind ? "watch" : saved?.account && !creating ? "home" : "create");
+function show(): void {
+  const at = panel || root(), home = at === "home";
+  for (const v of document.querySelectorAll<HTMLElement>("#body>section")) v.hidden = v.id !== `v-${at}`;
+  $("back").hidden = !panel;
+  $("chain").hidden = !!panel;
+  $("addr").hidden = $("menu").hidden = !home;
+  $("title").hidden = home;
+  $("title").textContent = panel ? PANELS[panel][0] : "XDC Wallet";
+  $("foot").hidden = !!panel || !$("toast").hidden;
+}
+/** Opens a panel, or with "" the page's main one. */
+function go(to: Panel | ""): void {
+  panel = to;
+  if (!busy && !$("toast").classList.contains("bad")) say("");
+  if (to !== "words") hideWords();
+  if (to === "words") {
+    $("wordList").replaceChildren(...Array.from({ length: 24 }, () => el("li", "", "hidden")));
+    $("reveal").hidden = false;
+    $<HTMLButtonElement>("wordsDone").disabled = true;
+  }
+  show();
+  $("body").scrollTop = 0;
+  if (matchMedia("(max-width:820px)").matches) scrollTo(0, 0); // the wallet starts right below the pinned 3D view
+  $("title").focus({ preventScroll: true });
+}
+function hideWords(): void { $("wordList").replaceChildren(); }
+const TABS = ["Tokens", "Activity", "Security"] as const;
+function tab(name: (typeof TABS)[number]): void {
+  for (const t of TABS) {
+    $(`tab${t}`).setAttribute("aria-selected", String(t === name));
+    $(`tab${t}`).tabIndex = t === name ? 0 : -1;
+    $(`p-${t.toLowerCase()}`).hidden = t !== name;
+  }
+}
+/** Whether this browser's owner has saved the words or a backup file. */
+const isSafe = (): boolean => { try { return localStorage.getItem(`${slot()}-safe`) === saved?.account; } catch { return false; } };
+function markSafe(): void {
+  try { localStorage.setItem(`${slot()}-safe`, saved!.account!); } catch { /* the reminder stays */ }
+  render();
+}
+/** Rings like the ones a payment crosses in the 3D view, turned by the address, so each wallet has its own face. */
+function face(a: Address): string {
+  const b = hexToBytes(a), tones = ["#8fd3ff", "#ffffff", "#4f9fd8", "#bfe6d8", "#d9ccff"];
+  const ring = (r: number, i: number): string => {
+    const c = 2 * Math.PI * r, on = c * (0.35 + (b[i]! / 255) * 0.5);
+    return `<circle cx="17" cy="17" r="${r}" fill="none" stroke="${tones[b[i + 3]! % tones.length]}" stroke-width="3.4" stroke-dasharray="${on.toFixed(1)} ${(c - on).toFixed(1)}" transform="rotate(${Math.round((b[i + 6]! / 255) * 360)} 17 17)"/>`;
+  };
+  return `<svg viewBox="0 0 34 34" aria-hidden="true"><circle cx="17" cy="17" r="17" fill="#1b3d5e" stroke="none"/>${ring(12, 0)}${ring(7, 1)}<circle cx="17" cy="17" r="2.600" fill="${tones[b[9]! % tones.length]}" stroke="none"/></svg>`;
+}
+function qrSvg(text: string): string {
+  const q = qrcode(0, "M");
+  q.addData(text);
+  q.make();
+  const n = q.getModuleCount();
+  let d = "";
+  for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) if (q.isDark(y, x)) d += `M${x} ${y}h1v1h-1z`;
+  return `<svg viewBox="0 0 ${n} ${n}" shape-rendering="crispEdges" aria-hidden="true"><path d="${d}"/></svg>`;
+}
+
 function setBusy(on: boolean): void {
   busy = on;
-  for (const b of document.querySelectorAll<HTMLButtonElement | HTMLInputElement>("aside button:not(.text):not([role=tab]):not(#addr):not(#copy), [name=set]")) b.disabled = on;
+  $("toast").classList.toggle("busy", on);
+  if (!on && !$("toast").classList.contains("bad")) say($("status").textContent); // starts its timer
+  for (const b of document.querySelectorAll<HTMLButtonElement | HTMLInputElement>("aside button:not([data-nav]):not([role=tab]), [name=set]")) b.disabled = on;
 }
 async function guarded(work: () => Promise<void>): Promise<void> {
   if (busy) return;
@@ -150,38 +272,49 @@ async function guarded(work: () => Promise<void>): Promise<void> {
   }
 }
 function render(): void {
-  $("create").hidden = (!!saved?.account && saved.deployed !== false) || !chain.kind;
-  $("watch").hidden = !!chain.kind;
   $("why").textContent = chain.reason;
-  $("wallet").hidden = !saved?.account;
-  $("keys").hidden = !saved?.account;
   const admin = !!saved?.account && saved.kind !== "compact" && saved.deployed !== false;
   $("change").hidden = !admin;
   $("recovery").hidden = !admin;
   const v4 = admin && saved?.kind === "v4";
   for (const id of ["limit", "freeze", "holdBox"]) $(id).hidden = !v4;
-  $("test").hidden = $("protect").hidden = !saved?.account;
   renderHeld();
+  if (panel && panel !== "import" && !saved?.account) panel = "";
+  show();
   $("early").hidden = !counterfactual() || !!saved;
   $("showWords").hidden = !saved?.secret;
   $("phraseNote").hidden = !saved?.secret;
   $("phraseNote").textContent = "Your 24 backup words bring back every key and this wallet's address. After a key change done by recovery, keep the backup file as well: the old words no longer find the wallet.";
-  $("future").hidden = !saved?.account || saved.deployed !== false;
-  if (saved?.account) $("future").textContent = `Your wallet address, before the wallet exists: ${saved.account} (${xdcForm(saved.account)}). You can receive XDC at it now.`;
-  $("make").textContent = saved?.deployed === false ? "Create the wallet at this address" : "Create wallet";
+  $("unborn").hidden = saved?.deployed !== false;
+  const safe = isSafe();
+  $("unsafe").hidden = safe || saved?.deployed === false;
+  state("stBackup", safe ? "Saved" : "Not saved yet", safe ? "on" : "bad");
   if (!chain.kind) { scene.setGates([]); return; }
   scene.setGates(["ECDSA", ...(saved?.pq.map((k) => k.scheme) ?? chosen())]);
   if (!saved?.account) return;
   const pq = saved.pq;
-  $("addr").textContent = short(saved.account);
+  $("addrText").textContent = `${saved.account.slice(0, 6)}…${saved.account.slice(-4)}`;
   $("full").textContent = saved.account;
+  $("fullXdc").textContent = xdcForm(saved.account);
+  $("recvChain").textContent = $("onChain").textContent = `Chain ${chainId}`;
+  if ($("face").dataset.of !== saved.account) {
+    $("face").dataset.of = saved.account;
+    $("face").innerHTML = face(saved.account);
+    $("qr").innerHTML = qrSvg(saved.account);
+  }
   $<HTMLSelectElement>("stolen").replaceChildren(...pq.map((_, i) => new Option(["ECDSA", ...pq.slice(0, i).map((k) => k.scheme)].join(" and "), String(i))));
 }
 async function refresh(): Promise<void> {
   if (!saved?.account) return;
-  balance = await rpc.balance(saved.account);
+  const s = saved, [mine, fees] = await Promise.all([rpc.balance(s.account!), rpc.balance(privateKeyToAccount(s.fees).address).catch(() => undefined)]);
+  if (saved !== s) return;
+  balance = mine;
   const [whole, part = ""] = formatEther(balance).split(".");
-  $("balance").textContent = `${num(BigInt(whole!))}${part ? "." + part.slice(0, 4) : ""} XDC`;
+  const text = `${num(BigInt(whole!))}${part ? "." + part.slice(0, 4) : ""}`;
+  $("balance").textContent = `${text} XDC`;
+  $("tokenXdc").textContent = text;
+  $("have").textContent = `${text} XDC available`;
+  if (fees !== undefined) $("tokenFee").textContent = xdc(fees).replace(" XDC", "");
   await refreshAdmin();
 }
 const ZERO: Hex = `0x${"00".repeat(32)}`;
@@ -203,7 +336,7 @@ async function refreshAdmin(force = false): Promise<void> {
   const rotLate = rot && s.kind === "v4" && t > rotAt + LIFETIME;
   (($("applyRot") as HTMLButtonElement).disabled) = busy || t < rotAt || rotLate;
   $("cancelRot").hidden = !rot || !!s.next?.recovery;
-  $("propose").hidden = rot;
+  $("propose").hidden = $("rotBox").hidden = rot;
   $("changeNote").textContent = rotLate ? "A key change was not applied in time and has expired. Cancel it, then start again if you still want it." : rot
     ? `A key change is waiting. It can be applied from ${when(rotAt)}.${mine ? "" : " These are not keys this browser proposed: cancel it unless you made it elsewhere."}`
     : "Replace every key of this wallet. The change waits one hour, and until then your current keys can cancel it. Payments signed before the change stop working after it."
@@ -225,6 +358,7 @@ async function refreshAdmin(force = false): Promise<void> {
       : oldRec ? "This wallet's signing keys were changed, but recovery keys set earlier still work: whoever has them can take the wallet after 7 days. If your old keys may have been stolen, or you did not set these recovery keys, replace them now."
       : "On. Your recovery keys can take over after a 7-day wait that your current keys can stop.";
   if (s.kind === "v4") await refreshV4(s, w);
+  $("alarm").hidden = !document.querySelector("#stLimit.bad,#stFreeze.bad,#stRecovery.bad,#stChange.bad");
   if (rec && !ours) say("Someone started a recovery of this wallet. Open Recovery to stop it.", true);
 }
 
@@ -275,6 +409,9 @@ async function refreshV4(s: Saved, w: Wallet): Promise<void> {
 function renderHeld(): void {
   const list = saved?.held ?? [];
   $("held").hidden = !list.length;
+  $("count").hidden = !list.length;
+  $("count").textContent = String(list.length);
+  $("nothing").hidden = rows.length > 0 || list.length > 0;
   $("heldRows").replaceChildren(...list.map((h) => {
     const li = document.createElement("li"), t = document.createElement("span"), undo = document.createElement("button"), go = document.createElement("button");
     const due = Number(now()) >= h.releaseAt;
@@ -376,7 +513,7 @@ async function create(early = false): Promise<void> {
     render();
     say("Adding 25 test XDC");
     await faucet(saved.account!, "wallet");
-    say("Your wallet is ready. Write down your 24 backup words: open Backup, then Show backup words.");
+    say("Your wallet is ready. Next, back it up.");
     return;
   }
   saved ??= {
@@ -443,13 +580,13 @@ async function pay(to: Address, value: bigint, stolen?: number): Promise<void> {
     const block = Number(r.blockNumber), gas = `${num(BigInt(r.gasUsed))} gas`, amount = `${formatEther(value)} XDC`;
     if (r.status === "0x1") {
       await flight.pass(block);
-      log({ text: attack ? `Attack succeeded: ${amount} taken` : `Sent ${amount} to ${short(to)}`, ok: !attack, note: `${gas}. The chain checked ${s.pq.length + 1} signatures.`, block });
+      log({ text: attack ? `Attack succeeded: ${amount} taken` : `Sent ${amount} to ${short(to)}`, ok: !attack, note: `${gas}. The chain checked ${s.pq.length + 1} signatures.`, block, ...(attack ? { kind: "attack" as const } : { kind: "out" as const, amount: `-${amount}`, to }) });
       say(attack ? "The attack worked. That should never happen, so please report it." : `${amount} arrived in block ${block}.`, attack);
     } else {
       const at = why?.name === "QuantumAuthFailed" && why.signer !== undefined ? why.signer + 1 : 0;
       await flight.stop(at);
       const gate = at ? s.pq[at - 1]!.scheme : (why?.name ?? "the contract");
-      log({ text: attack ? `Theft of ${amount} blocked` : "Payment refused", ok: attack, note: `Stopped at ${gate}. ${gas}, paid by the sender.`, block });
+      log({ text: attack ? `Theft of ${amount} blocked` : "Payment refused", ok: attack, note: `Stopped at ${gate}. ${gas}, paid by the sender.`, block, ...(attack ? { kind: "attack" as const } : {}) });
       say(attack ? `Blocked at ${gate}. The chain rejected it in block ${block} and no XDC left the wallet.` : `Refused at ${gate}.`, !attack);
     }
   } catch (e) { flight.abort(); throw e; }
@@ -663,7 +800,7 @@ async function recoveryStart(kit: RecoveryKit): Promise<void> {
   const proof = await signAll(keys.ecdsa, keys.pq, w.rotationProofDigest(kit.account, next));
   await admin(s, w, w.proposeRecoveryData(rec, next, deadline, approval, proof), "Recovery started");
   render();
-  say(`Recovery started. It can be finished after 7 days if the wallet's current keys do not stop it. Your NEW backup words: ${toWords(secret)}`);
+  say(`Recovery started. It can be finished after 7 days if the wallet's current keys do not stop it. Your backup words are new: open Backup and write them down now.`);
 }
 async function recoveryFinish(): Promise<void> {
   const s = saved!, w = await walletOf(s, ZERO);
@@ -676,12 +813,12 @@ async function recoveryFinish(): Promise<void> {
 }
 
 /** Restores from the 24 words: the first wallet (index 0) of the chosen signatures, as created or after key changes. */
-async function restoreWords(words: string): Promise<void> {
+async function restoreWords(words: string, schemes: SchemeName[]): Promise<void> {
   if (!counterfactual()) throw new Error("This chain has no wallet address that comes from backup words. Restore from the backup file.");
   const secret = fromWords(words);
-  let s = await plan(secret, chosen()), code = await rpc.call<Hex>("eth_getCode", [s.account!, "latest"]);
+  let s = await plan(secret, schemes), code = await rpc.call<Hex>("eth_getCode", [s.account!, "latest"]);
   if (code === "0x" && s.kind === "v4") { // the words may belong to a wallet made before V4, which has another address
-    const old = await plan(secret, chosen(), "v3"), its = await rpc.call<Hex>("eth_getCode", [old.account!, "latest"]);
+    const old = await plan(secret, schemes, "v3"), its = await rpc.call<Hex>("eth_getCode", [old.account!, "latest"]);
     if (its !== "0x" || (await rpc.balance(old.account!)) > 0n) { s = old; code = its; }
   }
   if (code !== "0x") {
@@ -760,9 +897,10 @@ async function follow(): Promise<void> {
       if (start) for (let n = tip - 1; n > Math.max(0, tip - 23); n--) void fetchBlock(n).then(place, () => undefined);
       const type = got.findLast((g) => g.cert?.type)?.cert?.type;
       $("net").textContent = type ? `Live. Validators vote with ${type}.` : "Live";
+      $("dot").className = "on";
       void refresh().catch(() => undefined);
-    } else if (Date.now() / 1000 - (times.get(seen) ?? 0) > 20) $("pace").textContent = "Latest block. The chain has paused.";
-  } catch { $("net").textContent = "Lost the connection to the chain. Retrying."; }
+    } else if (Date.now() / 1000 - (times.get(seen) ?? 0) > 20) { $("pace").textContent = "Latest block. The chain has paused."; $("dot").className = "bad"; }
+  } catch { $("net").textContent = "Lost the connection to the chain. Retrying."; $("dot").className = "bad"; }
   setTimeout(() => void follow(), document.hidden ? 4000 : 700);
 }
 async function showBlock(n: number): Promise<void> {
@@ -790,14 +928,37 @@ async function showBlock(n: number): Promise<void> {
 
 // ------------------------------------------------------------------ wiring
 scene.onSelect = (b) => void showBlock(b.number).catch((e) => say(message(e), true));
-$("make").onclick = () => void guarded(() => create());
-$("early").onclick = () => void guarded(() => create(true));
-$("byWords").onclick = () => { $("words").hidden = !$("words").hidden; };
+const build = (early = false): Promise<void> => guarded(async () => {
+  creating = !early && !saved?.account;
+  try { await create(early); } finally { creating = false; render(); }
+});
+$("make").onclick = $("makeNow").onclick = () => void build();
+$("early").onclick = () => void build(true);
+$("haveOne").onclick = () => go("import");
+$("back").onclick = () => go(panel ? PANELS[panel][1] : "");
+$("goSend").onclick = () => { wrong(""); renderRecent(); go("send"); };
+$("goReceive").onclick = () => go("receive");
+$("goTest").onclick = () => go("test");
+$("goBackup").onclick = () => go("backup");
+for (const b of document.querySelectorAll<HTMLElement>("[data-go]")) b.onclick = () => go(b.dataset.go as Panel);
+addEventListener("keydown", (e) => { if (e.key === "Escape" && panel && !sheet().open) $("back").click(); });
+$("hush").onclick = () => say("");
+$("sheetX").onclick = () => sheet().close();
+sheet().onclick = (e) => { if (e.target === sheet()) sheet().close(); }; // a click beside the sheet
 $("words").onsubmit = (e) => {
   e.preventDefault();
-  void guarded(() => restoreWords($<HTMLInputElement>("phrase").value).finally(() => { $<HTMLInputElement>("phrase").value = ""; }));
+  void guarded(() => restoreWords($<HTMLTextAreaElement>("phrase").value, $<HTMLSelectElement>("wordset").value.split(",") as SchemeName[]).then(() => {
+    $<HTMLTextAreaElement>("phrase").value = "";
+    markSafe();
+    go("");
+  }));
 };
-$("showWords").onclick = () => say(`Write these down, in order, and keep them offline: ${toWords(hexToBytes(saved!.secret!))}`);
+$("reveal").onclick = () => {
+  $("wordList").replaceChildren(...toWords(hexToBytes(saved!.secret!)).split(" ").map((w) => el("li", "", w)));
+  $("reveal").hidden = true;
+  $<HTMLButtonElement>("wordsDone").disabled = false;
+};
+$("wordsDone").onclick = () => { markSafe(); go(""); say("Backup saved. Keep the words offline."); };
 $("propose").onclick = () => void guarded(proposeRotation);
 $("applyRot").onclick = () => void guarded(applyRotation);
 $("cancelRot").onclick = () => void guarded(cancelRotation);
@@ -829,34 +990,96 @@ for (const r of document.querySelectorAll<HTMLInputElement>("[name=set]")) {
 $("top").onclick = () => void guarded(async () => {
   say("Asking the faucet");
   const r = await faucet(saved!.account!, "wallet");
-  log({ text: "Received 25 XDC", ok: true, note: "From the test faucet", block: r.block });
+  log({ text: "Received 25 XDC", ok: true, note: "From the test faucet", block: r.block, kind: "in", amount: "+25 XDC" });
   say("25 test XDC added.");
 });
-const tab = (receive: boolean): void => {
-  $("send").hidden = receive;
-  $("receive").hidden = !receive;
-  $("tabSend").setAttribute("aria-selected", String(!receive));
-  $("tabReceive").setAttribute("aria-selected", String(receive));
-};
+TABS.forEach((t, i) => {
+  $(`tab${t}`).onclick = () => tab(t);
+  $(`tab${t}`).onkeydown = (e) => {
+    const step = e.key === "ArrowRight" ? 1 : e.key === "ArrowLeft" ? 2 : 0;
+    if (!step) return;
+    const to = TABS[(i + step) % 3]!;
+    tab(to);
+    $(`tab${to}`).focus();
+  };
+});
 $("more").onclick = () => { allRows = !allRows; renderLog(); };
-$("tabSend").onclick = () => tab(false);
-$("tabReceive").onclick = () => tab(true);
-$("max").onclick = () => { $<HTMLInputElement>("amount").value = formatEther(balance); };
-$("addr").onclick = $("copy").onclick = async () => { // the clipboard is missing on plain http, so fall back to showing it
-  try { await navigator.clipboard.writeText(saved!.account!); say("Address copied."); } catch { say(saved!.account!); }
+for (const b of document.querySelectorAll<HTMLElement>("[data-part]")) b.onclick = () => { $<HTMLInputElement>("amount").value = formatEther((balance * BigInt(b.dataset.part!)) / 100n); };
+const copyText = async (text: string): Promise<void> => { // the clipboard is missing on plain http, so fall back to showing it
+  try { await navigator.clipboard.writeText(text); say("Address copied."); } catch { say(text); }
 };
-$("chain").onchange = () => { location.hash = $<HTMLSelectElement>("chain").value; };
+$("addr").onclick = $("copy").onclick = () => void copyText(saved!.account!);
+$("copyXdc").onclick = () => void copyText(xdcForm(saved!.account!));
+$("menu").onclick = () => {
+  const item = (name: string, title: string, sub: string, work: () => void): HTMLElement => {
+    const b = row(name, "", title, sub);
+    b.onclick = () => { sheet().close(); work(); };
+    return b;
+  };
+  openSheet("Menu",
+    item("save", "Backup", "24 words or a file", () => go("backup")),
+    item("file", "Open a file", "Freeze, escape, recovery or backup", () => { if (!busy) $("file").click(); }),
+    item("remove", "Remove wallet", "Deletes the keys from this browser", () => { if (!busy) askForget(); }));
+};
+$("chain").onclick = $("otherChain").onclick = () => {
+  const offline = (c: ChainState): boolean => c.reason.includes("no public RPC");
+  const rank = (c: ChainState): number => (c.kind ? 0 : offline(c) ? 2 : 1);
+  openSheet("Choose a network", ...[...chains].sort((a, b) => rank(a) - rank(b) || a.chainId - b.chainId).map((c) => {
+    const b = row("chain", c.kind ? "coin" : "", `Chain ${c.chainId}`, c.kind ? (c.kind === "compact" ? "Wallet, payments only" : "Full wallet") : offline(c) ? "Offline" : "View only", c === chain ? icon("check") : undefined);
+    b.disabled = offline(c);
+    if (c === chain) b.setAttribute("aria-current", "true");
+    b.onclick = () => { sheet().close(); if (c !== chain && !busy) location.hash = String(c.chainId); };
+    return b;
+  }));
+};
 addEventListener("hashchange", () => location.reload());
+/** The payment on the review panel. */
+let draft: { to: Address; value: bigint; wait: number } | undefined;
+function renderRecent(): void {
+  const list = [...new Set(rows.flatMap((x) => (x.to ? [x.to] : [])))].slice(0, 2);
+  $("recent").hidden = !list.length;
+  $("recent").replaceChildren("Recent", ...list.map((a) => {
+    const b = el("button", "", short(a));
+    b.type = "button";
+    b.dataset.nav = "";
+    b.onclick = () => { $<HTMLInputElement>("to").value = a; };
+    return b;
+  }));
+}
+const wrong = (text: string): void => { $("sendError").textContent = text; $("sendError").hidden = !text; };
+$("send").oninput = () => wrong("");
 $("send").onsubmit = (e) => {
   e.preventDefault();
+  wrong("");
   void guarded(async () => {
     const to = $<HTMLInputElement>("to").value.trim().replace(/^xdc/i, "0x"), text = $<HTMLInputElement>("amount").value.trim();
-    if (!isAddress(to)) throw new Error("Enter a full address that starts with 0x or xdc. If you typed it by hand, check it for a mistake.");
-    if (!/^\d+(\.\d{1,18})?$/.test(text) || parseEther(text) === 0n) throw new Error("Enter an amount above zero, such as 1.5.");
+    if (!isAddress(to)) return wrong("Enter a full address that starts with 0x or xdc. If you typed it by hand, check it for a mistake.");
+    if (!/^\d+(\.\d{1,18})?$/.test(text) || parseEther(text) === 0n) return wrong("Enter an amount above zero, such as 1.5.");
     await refresh();
-    if (parseEther(text) > balance) throw new Error(`The wallet holds ${formatEther(balance)} XDC, which is less than that.`);
-    const wait = saved!.kind === "v4" ? Number($<HTMLSelectElement>("hold").value) : 0;
-    if (wait) await hold(getAddress(to), parseEther(text), wait); else await pay(getAddress(to), parseEther(text));
+    if (parseEther(text) > balance) return wrong(`The wallet holds ${formatEther(balance)} XDC, which is less than that.`);
+    const s = saved!, wait = s.kind === "v4" ? Number($<HTMLSelectElement>("hold").value) : 0;
+    const price = BigInt(await rpc.call<Hex>("eth_gasPrice"));
+    draft = { to: getAddress(to), value: parseEther(text), wait };
+    $("cfAmount").textContent = `${text} XDC`;
+    $("cfList").replaceChildren(...pairs([
+      ["To", draft.to], ["Network", `Chain ${chainId}`], ["When", wait ? `Held ${wait / 60} minutes, you can undo it` : "Now"],
+      ["Signed with", ["ECDSA", ...s.pq.map((k) => k.scheme)].join(", ")],
+      ["Network fee", `About ${xdc(price * gasFor(s))}, from your fee balance${s.deployed === false ? ". Creating the wallet costs extra" : ""}`],
+    ]));
+    if (panel === "send") go("confirm");
+  });
+};
+$("cfNo").onclick = () => go("send");
+$("cfYes").onclick = () => {
+  const d = draft;
+  if (!d || busy) return;
+  go("");
+  tab("Activity");
+  void guarded(async () => {
+    try { if (d.wait) await hold(d.to, d.value, d.wait); else await pay(d.to, d.value); } catch (e) { go("send"); throw e; } // the form still has what was typed
+    draft = undefined;
+    for (const id of ["to", "amount"]) $<HTMLInputElement>(id).value = "";
+    $<HTMLSelectElement>("hold").value = "0";
   });
 };
 $("attack").onsubmit = (e) => {
@@ -865,30 +1088,34 @@ $("attack").onsubmit = (e) => {
 };
 $("backup").onclick = () => {
   download(`xdc-quantum-wallet-${chainId}.json`, saved);
+  markSafe();
   say("Backup downloaded. Anyone with that file can spend from this wallet.");
 };
-let armed = 0;
-$("forget").onclick = () => {
-  if (Date.now() - armed > 6000) {
-    armed = Date.now();
-    say("This cannot be undone without a backup. Press the button again to remove the wallet.", true);
-    return;
-  }
-  armed = 0;
-  saved = undefined;
-  store();
-  rows = [];
-  try { localStorage.removeItem(`${slot()}-log`); } catch { /* nothing was kept */ }
-  renderLog();
-  render();
-  say("Wallet removed from this browser.");
-};
+function askForget(): void {
+  const yes = el("button", "danger", "Remove wallet"), no = el("button", "quiet", "Keep it");
+  no.onclick = () => sheet().close();
+  yes.onclick = () => {
+    sheet().close();
+    saved = undefined;
+    store();
+    rows = [];
+    try { for (const x of ["log", "safe"]) localStorage.removeItem(`${slot()}-${x}`); } catch { /* nothing was kept */ }
+    renderLog();
+    tab("Tokens");
+    go("");
+    render();
+    say("Wallet removed from this browser.");
+  };
+  openSheet("Remove this wallet?", el("p", "", isSafe() ? "You will need your backup to open it again." : "You have not backed it up. Without a backup nobody can open it again, and its XDC is lost."), el("div", "pair", no, yes));
+}
 $<HTMLInputElement>("file").onchange = (e) => {
   const input = e.target as HTMLInputElement, f = input.files?.[0];
   if (!f) return;
   void guarded(async () => {
     const text = await f.text().finally(() => { input.value = ""; });
     const kit = ((): RecoveryKit | null => { try { const k = JSON.parse(text) as RecoveryKit; return k?.recoveryKit === 1 && isAddress(k.account) ? k : null; } catch { return null; } })();
+    panel = ""; // whatever the file is for, its result shows on the main panel
+    show();
     if (kit) return recoveryStart(kit);
     const em = ((): Partial<FreezeFile & EscapeFile> | null => { try { return JSON.parse(text) as Partial<FreezeFile & EscapeFile>; } catch { return null; } })();
     if (em?.freezeFile === 1 && em.account && isAddress(em.account)) return useFreeze(em as FreezeFile);
@@ -897,6 +1124,7 @@ $<HTMLInputElement>("file").onchange = (e) => {
     if (s.chainId !== chainId) throw new Error(`That backup is for chain ${s.chainId}. This page is on ${chainId}.`);
     saved = s;
     store();
+    if (s.account) markSafe();
     render();
     say("Wallet restored.");
   });
@@ -916,12 +1144,9 @@ async function start(): Promise<void> {
   chain = all.find((c) => c.chainId === Number(wanted)) ?? all.find((c) => c.chainId === HOME_CHAIN && c.kind) ?? all.find((c) => c.kind) ?? all[0]!;
   chainId = chain.chainId;
   rpc = new Rpc(`/rpc/${chainId}`);
+  chains = all;
   const offline = (c: ChainState): boolean => c.reason.includes("no public RPC");
-  $("chain").replaceChildren(...all.map((c) => {
-    const o = new Option(`Chain ${c.chainId}${c.kind ? "" : offline(c) ? ", offline" : ", view only"}`, String(c.chainId), false, c === chain);
-    o.disabled = offline(c);
-    return o;
-  }));
+  $("chainName").textContent = `Chain ${chainId}`;
   try {
     const t = localStorage.getItem(slot());
     if (t) saved = parseSaved(t);
@@ -940,6 +1165,8 @@ async function start(): Promise<void> {
       el.querySelector("span")!.replaceChildren(b, `ECDSA and ${scheme}.${usable.length > 1 ? ` ${note}` : ""}`);
     });
   }
+  $("wordset").replaceChildren(...[...document.querySelectorAll<HTMLLabelElement>(".pick")].filter((p) => !p.hidden)
+    .map((p) => { const v = p.querySelector("input")!.value; return new Option(["ECDSA", ...v.split(",")].join(", "), v); }));
   render();
   if (offline(chain)) { say(chain.reason, true); return; }
   if (wanted && Number(wanted) !== chainId) say(`This app does not know chain ${wanted.slice(0, 20)}. It shows chain ${chainId} instead.`, true);
@@ -959,7 +1186,7 @@ async function start(): Promise<void> {
     const old = deprecatedIn(saved.pq.map((k) => k.scheme), chain.deprecated as Partial<Record<SchemeName, string>> | undefined);
     if (old.length) {
       say(`${old.map((o) => `${o.scheme} is no longer advised (${o.note})`).join(". ")}. Change your keys: open Change keys.`, true);
-      if (saved.kind !== "compact") ($("change") as HTMLDetailsElement).open = true;
+      if (saved.kind !== "compact") go("change");
     }
   }
   await refresh();
