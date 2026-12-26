@@ -3,7 +3,7 @@ import { bytesToHex, formatEther, fromRlp, getAddress, hexToBytes, isAddress, ke
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { Rpc } from "../src/rpc.ts";
 import { SCHEMES, deprecatedIn, type SchemeName } from "../src/schemes.ts";
-import type { ChainState } from "../src/chains.ts";
+import { HOME_CHAIN, type ChainState } from "../src/chains.ts";
 import { DEFAULT_CHANNEL, KIND, MIN_RECOVERY_DELAY, UNLIMITED, NO_ENTRY_POINT, Wallet, configHash, createGas, ecdsa, payGas, type Artifact, type Key, type KeySet, type Kind, type Sigs } from "../src/wallet.ts";
 import { ecdsaKey, feesKey, fromWords, newSecret, schemeSeed, toWords } from "../src/backup.ts";
 import { xdcForm } from "../src/address.ts";
@@ -908,7 +908,7 @@ async function start(): Promise<void> {
   await document.fonts.load('700 40px "Hanken Grotesk Variable"').catch(() => undefined);
   const all = (await (await fetch("/api/config")).json()) as ChainState[];
   const wanted = location.hash.slice(1);
-  chain = all.find((c) => c.chainId === Number(wanted)) ?? all.find((c) => c.chainId === 20220) ?? all[0]!;
+  chain = all.find((c) => c.chainId === Number(wanted)) ?? all.find((c) => c.chainId === HOME_CHAIN && c.kind) ?? all.find((c) => c.kind) ?? all[0]!;
   chainId = chain.chainId;
   rpc = new Rpc(`/rpc/${chainId}`);
   const offline = (c: ChainState): boolean => c.reason.includes("no public RPC");

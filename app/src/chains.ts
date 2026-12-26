@@ -17,7 +17,10 @@ export interface ChainState {
   /** Schemes the operator marks as no longer advised on this chain, with the reason shown to users. */
   deprecated?: Record<string, string>;
 }
+/** The chain the page opens on when the address names none. */
+export const HOME_CHAIN = 20236;
 export const CHAINS: ChainInfo[] = [
+  { id: 20236, rpc: "http://127.0.0.1:47101", local: true },
   { id: 20220, rpc: "http://127.0.0.1:44101", local: true },
   { id: 20200, rpc: "http://127.0.0.1:38101", local: true },
   ...Array.from({ length: 11 }, (_, i) => ({ id: 5051 + i, rpc: `https://rpc.xone.sh/${5051 + i}` })),
