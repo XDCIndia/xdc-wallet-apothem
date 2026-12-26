@@ -5,6 +5,9 @@ import { privateKeyToAccount } from "viem/accounts";
 export interface RpcReply { result?: unknown; error?: { code: number; message: string; data?: unknown } }
 export interface Receipt { status: Hex; blockNumber: Hex; gasUsed: Hex; contractAddress: Address | null; transactionHash: Hex; logs?: { address: Address; topics: Hex[]; data: Hex }[] }
 
+/** The server or node turned the request away because of too many requests. */
+class Busy extends Error { constructor() { super("The network is busy. Wait a few seconds and try again."); } }
+
 export class Rpc {
   readonly url: string;
   constructor(url: string) { this.url = url; }
@@ -12,11 +15,14 @@ export class Rpc {
   /**
    * Public nodes lose the odd request (1 in 70 measured), so anything except sending a transaction is
    * tried three times. Simple reads are answered within 3 s, so their first try gives up after 5 s.
+   * HTTP 429 means the request was turned away and never reached a node, so everything waits and tries
+   * again, sending included: the same signed transaction cannot run twice.
    */
   async raw(method: string, params: unknown[]): Promise<RpcReply> {
     const slow = /^eth_(call|estimateGas|sendRawTransaction)$/.test(method), last = method === "eth_sendRawTransaction" ? 0 : 2;
-    for (let n = 0; ; n++) {
+    for (let n = 0, busy = 0; ; n++) {
       try { return await this.once(method, params, slow ? 20_000 : [5_000, 10_000, 20_000][n]!); } catch (e) {
+        if (e instanceof Busy && busy < 8) { n--; await new Promise((f) => setTimeout(f, 500 * ++busy)); continue; }
         if (n >= last) throw e;
         await new Promise((f) => setTimeout(f, 600));
       }
@@ -28,6 +34,7 @@ export class Rpc {
       method: "POST", headers: { "content-type": "application/json" }, signal: AbortSignal.timeout(timeoutMs),
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
     });
+    if (r.status === 429) throw new Busy();
     if (!r.ok) throw new Error(`The node answered HTTP ${r.status}`);
     return (await r.json()) as RpcReply;
   }
@@ -60,7 +67,7 @@ export class Rpc {
     });
     // The hash is known before sending. If the connection fails the transaction may still have gone
     // through, so report the hash and let the receipt decide. A refusal by the node is a real error.
-    const reply = await this.raw("eth_sendRawTransaction", [raw]).catch(() => null);
+    const reply = await this.raw("eth_sendRawTransaction", [raw]).catch((e: unknown) => { if (e instanceof Busy) throw e; return null; });
     if (reply?.error && !/already known/i.test(reply.error.message)) throw new Error(`The node refused the transaction: ${reply.error.message}`);
     return keccak256(raw);
   }

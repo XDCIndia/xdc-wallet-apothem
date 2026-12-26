@@ -7,12 +7,14 @@ import { Rpc } from "../src/rpc.ts";
 
 const chainId = Number(process.argv[2]), app = process.argv[3] ?? "http://localhost:20221";
 let n = 0, dropped = 0, lost = 0;
+const turnedAway = new Set<string>(); // sends refused once with 429, before they reach the app
 const proxy = createServer(async (req, res) => {
   const parts: Buffer[] = [];
   for await (const c of req as AsyncIterable<Buffer>) parts.push(c);
   const body = Buffer.concat(parts).toString();
   const send = body.includes("eth_sendRawTransaction");
   if (!send && ++n % 3 === 0) { dropped++; res.writeHead(500).end(); return; }
+  if (send && !turnedAway.has(body)) { turnedAway.add(body); res.writeHead(429).end(); return; }
   const r = await fetch(`${app}/rpc/${chainId}`, { method: "POST", body });
   const text = await r.text();
   if (send) { lost++; res.writeHead(502).end(); return; } // delivered, but the answer never comes back

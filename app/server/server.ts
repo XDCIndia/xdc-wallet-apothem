@@ -36,6 +36,8 @@ function knownHost(host: string): boolean {
 const PER_HOUR = 60; // faucet payments per chain
 const VISITOR_PER_HOUR = 12; // faucet payments per visitor, all chains together
 const HEAVY = new Set(["eth_call", "eth_estimateGas", "eth_sendRawTransaction"]);
+// A V4 page reads about 12 contract values at once, and people in one office share an address.
+const HEAVY_PER_SECOND = 8, HEAVY_BURST = 80, HEAVY_AT_ONCE = 24;
 
 /** Who is asking, or null for this machine itself. A forwarded address is believed only from a proxy on this machine. */
 function visitor(req: IncomingMessage): string | null {
@@ -139,7 +141,7 @@ const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> 
       const c = chains.get(Number(api[2]));
       if (!c) return reply(res, 404, { error: "Unknown chain" });
       const who = visitor(req);
-      if (who && !allow(`all ${who}`, 15, 150)) return reply(res, 429, { error: "Too many requests. Wait a few seconds." });
+      if (who && !allow(`all ${who}`, 30, 300)) return reply(res, 429, { error: "Too many requests. Wait a few seconds." });
       const q = await readJson(req);
       if (api[1] === "faucet") {
         if (typeof q.to !== "string" || !isAddress(q.to)) return reply(res, 400, { error: "Not an address" });
@@ -149,7 +151,7 @@ const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> 
       if (typeof q.method !== "string" || !ALLOWED.has(q.method)) return reply(res, 403, { jsonrpc: "2.0", id: 1, error: { code: -32601, message: "Method not allowed" } });
       const params = Array.isArray(q.params) ? q.params : [];
       if (!HEAVY.has(q.method)) return reply(res, 200, { jsonrpc: "2.0", id: 1, ...(await c.rpc.raw(q.method, params)) });
-      if (who && (heavyNow >= 8 || !allow(`heavy ${who}`, 2, 20))) return reply(res, 429, { error: "Too many requests. Wait a few seconds." });
+      if (who && (heavyNow >= HEAVY_AT_ONCE || !allow(`heavy ${who}`, HEAVY_PER_SECOND, HEAVY_BURST))) return reply(res, 429, { error: "Too many requests. Wait a few seconds." });
       heavyNow++;
       try { return reply(res, 200, { jsonrpc: "2.0", id: 1, ...(await c.rpc.raw(q.method, params)) }); } finally { heavyNow--; }
     }
