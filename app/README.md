@@ -22,13 +22,26 @@ Nothing is assumed about a chain. `scripts/setup-chain.ts` measures it and picks
 
 | Wallet | Used when | Can do |
 |---|---|---|
+| `HybridAccountV4` | one transaction may use 38M gas | V3 plus a daily limit, held payments and an emergency freeze |
 | `HybridAccountV3` | fees are not capped | tests its own keys at creation, can change signers, batches, contract calls |
 | `HybridAccountCompact` (377 bytes) | the RPC caps one transaction's fee | payments only, the page tests the keys by simulation before funding |
-| `HybridAccountV3` + `FalconVerifier` | no precompile and no fee cap | the same, with Falcon checked by a contract (3 to 6 million gas a payment) |
+| `HybridAccountV4` or `V3` + `FalconVerifier` | no precompile and no fee cap | the same, with Falcon checked by a contract (3 to 6 million gas a payment) |
 | view only | no precompile and a fee cap | live 3D view |
 
-Measured 2026-12-15: 20220, 5056, 5057 use V3. 5051, 5058, 5059 use Compact (1 XDC fee cap). 20200
-and 5060 use V3 with Falcon. 5052 to 5055 are view only. 5061 has no public RPC. Run the setup again when a chain changes.
+Measured 2026-12-26:
+
+| Chain | Wallet | Post-quantum signatures |
+|---|---|---|
+| **20236** (the page opens here, [live stats](https://skynet.xdcindia.com/stats?net=20236)) | V4 | Falcon-512, Falcon-1024 (in a contract: the chain has no precompile) |
+| 5056 | V3 | ML-DSA-65, SLH-DSA-128s |
+| 5058, 5059 | Compact | ML-DSA-65, SLH-DSA-128s |
+| 5051 to 5055 | view only | - |
+
+20200, 20220 and 5061 have no RPC the app can reach. 5057 and 5060 could not be set up that day. Run the
+setup again when a chain changes.
+
+On 20236 creating a V4 wallet costs 8.4M gas with Falcon-512 and 11.3M with Falcon-1024. A payment costs
+2.8M and 5.7M. `scripts/check-live.ts 20236` passes 45 of 45 for V4 and for V3.
 
 ## Wallet address, backup words, key changes (v4)
 
@@ -62,9 +75,10 @@ Needs Node 24+.
 npm install && npm run build
 node scripts/setup-chain.ts all                  # every chain in src/chains.ts, safe to repeat
 node scripts/setup-chain.ts 1234 http://host:8545 # any other chain (its faucet uses the public dev key)
-node server/server.ts 20221                      # then open http://localhost:20221/#5056
-node scripts/check-live.ts 5056                  # full check with real transactions
-node scripts/check-faults.ts 5056                # payments stay correct when the node is flaky
+node server/server.ts 20221                      # then open http://localhost:20221/#20236
+node scripts/check-live.ts 20236                 # full check with real transactions
+node scripts/check-v4.ts 20236 http://localhost:20221 --wait  # limit, hold, freeze, escape (takes over an hour)
+node scripts/check-faults.ts 20236               # payments stay correct when the node is flaky
 ./start.sh                                       # macOS: run as a background service that starts at login
 ```
 
