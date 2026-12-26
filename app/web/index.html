@@ -12,8 +12,8 @@
 <main>
   <aside>
     <header>
-      <h1>XDC quantum wallet</h1>
-      <select id="chain" aria-label="Test chain"></select>
+      <h1>XDC Wallet</h1>
+      <select id="chain" aria-label="Network"></select>
       <p id="net">Connecting to the chain</p>
     </header>
 
@@ -23,17 +23,21 @@
     </section>
 
     <section id="create" hidden>
-      <p class="lead">Every payment needs your normal signature and a post-quantum one. An attacker who breaks only one of them gets nothing.</p>
+      <h2 class="big">Create your wallet</h2>
+      <p class="lead">Every payment is signed twice or more: with a normal key and with post-quantum keys. A thief needs all of them.</p>
       <fieldset>
-        <legend>Signatures on this wallet</legend>
+        <legend>Signatures</legend>
         <label class="pick"><input type="radio" name="set" value="ML-DSA-65,SLH-DSA-128s" checked><span><b>Strongest</b>ECDSA, ML-DSA-65 and SLH-DSA-128s. Signing can take several seconds.</span></label>
         <label class="pick"><input type="radio" name="set" value="ML-DSA-65"><span><b>Fastest</b>ECDSA and ML-DSA-65. Signing is near instant.</span></label>
       </fieldset>
       <p id="future" hidden></p>
-      <button id="make" class="main">Create test wallet</button>
-      <button id="early" class="text" hidden>Get my address first, create the wallet later</button>
-      <button id="restore" class="text">Restore from a backup file</button>
-      <button id="byWords" class="text">Restore from 24 backup words</button>
+      <button id="make" class="main">Create wallet</button>
+      <button id="early" class="quiet" hidden>Get my address first</button>
+      <div class="have">
+        <p>Already have a wallet?</p>
+        <button id="byWords" class="text">Use 24 words</button>
+        <button id="restore" class="text">Open a backup file</button>
+      </div>
       <form id="words" hidden>
         <label for="phrase">Your 24 backup words, in order</label>
         <input id="phrase" autocomplete="off" spellcheck="false">
@@ -43,61 +47,107 @@
 
     <section id="wallet" hidden>
       <div class="purse">
+        <p class="cap">Balance</p>
         <p id="balance">0 XDC</p>
-        <button id="addr" class="text" title="Copy the wallet address"></button>
-        <button id="top" class="small">Add 25 test XDC</button>
+        <button id="addr" title="Copy the wallet address"></button>
       </div>
-      <form id="send" novalidate>
-        <label for="to">Send to</label>
+      <div class="tabs" role="tablist">
+        <button id="tabSend" role="tab" aria-selected="true" aria-controls="send">Send</button>
+        <button id="tabReceive" role="tab" aria-selected="false" aria-controls="receive">Receive</button>
+      </div>
+      <form id="send" role="tabpanel" aria-labelledby="tabSend" novalidate>
+        <label for="to">To</label>
         <input id="to" autocomplete="off" spellcheck="false" placeholder="0x or xdc address">
-        <label for="amount">Amount in XDC</label>
-        <div class="line"><input id="amount" inputmode="decimal" autocomplete="off" value="1"><button class="main">Sign and send</button></div>
+        <label for="amount">Amount</label>
+        <div class="unit"><input id="amount" inputmode="decimal" autocomplete="off" placeholder="0"><span>XDC</span><button type="button" id="max" class="text">Max</button></div>
+        <div id="holdBox" hidden>
+          <label for="hold">When</label>
+          <select id="hold">
+            <option value="0">Send now</option>
+            <option value="600">Hold 10 minutes, I can undo it</option>
+            <option value="3900">Hold 65 minutes, I can undo it</option>
+          </select>
+        </div>
+        <button class="main">Send</button>
       </form>
-      <form id="attack">
-        <h2>Attack this wallet</h2>
-        <label for="stolen">Pretend the attacker has broken</label>
-        <select id="stolen"></select>
-        <button class="danger">Try to steal 1 XDC</button>
-      </form>
+      <div id="receive" role="tabpanel" aria-labelledby="tabReceive" hidden>
+        <p class="cap">Your address</p>
+        <p id="full"></p>
+        <button id="copy" class="main">Copy address</button>
+        <button id="top" class="quiet">Get 25 test XDC</button>
+      </div>
     </section>
 
     <p id="status" role="status"></p>
 
+    <section id="held" hidden>
+      <h2>On hold</h2>
+      <ol id="heldRows"></ol>
+    </section>
+
     <section id="log" hidden>
       <h2>Activity</h2>
       <ol id="rows"></ol>
+      <button id="more" class="text" hidden></button>
     </section>
 
-    <details id="keys" hidden>
-      <summary>Keys and backup</summary>
-      <p>Your keys are stored in this browser without a password, so use this wallet for test XDC only. Losing any one key locks the wallet.</p>
-      <p id="phraseNote" hidden></p>
-      <p>Never send money to the wallet's ECDSA key address, and never sign an EIP-7702 delegation with that key. Only the wallet address below the balance holds money. That key alone is not quantum-safe.</p>
-      <button id="backup" class="small">Download key backup</button>
-      <button id="showWords" class="small" hidden>Show backup words</button>
-      <button id="forget" class="small">Remove from this browser</button>
-    </details>
-
-    <details id="change" hidden>
-      <summary>Change keys</summary>
-      <p id="changeNote">Replace every key of this wallet. The change waits one hour, and until then your current keys can cancel it. Payments signed before the change stop working after it.</p>
-      <label for="rotset">New signatures</label>
-      <select id="rotset"></select>
-      <p></p>
-      <button id="propose" class="small">Propose new keys</button>
-      <button id="applyRot" class="small" hidden>Apply new keys</button>
-      <button id="cancelRot" class="small" hidden>Cancel the change</button>
-    </details>
-
-    <details id="recovery" hidden>
-      <summary>Recovery</summary>
-      <p id="recNote">Off. Without recovery, losing one key locks the wallet. With it, a second set of keys can take over after 7 days, and your current keys can stop that.</p>
-      <button id="recOn" class="small">Turn on recovery</button>
-      <button id="recStop" class="small" hidden>Stop this recovery</button>
-      <button id="recFinish" class="small" hidden>Finish the recovery</button>
-    </details>
+    <section id="protect" hidden>
+      <h2>Protection</h2>
+      <details id="limit" hidden>
+        <summary>Daily limit<i id="stLimit"></i></summary>
+        <p id="limitNote"></p>
+        <form id="limitForm" novalidate>
+          <label for="limitXdc">Daily limit</label>
+          <div class="unit"><input id="limitXdc" inputmode="decimal" autocomplete="off" value="100"><span>XDC</span><button class="small">Set limit</button></div>
+        </form>
+        <button id="limitOff" class="small" hidden>Remove the limit</button>
+        <button id="limitApply" class="small" hidden>Apply the new limit</button>
+      </details>
+      <details id="freeze" hidden>
+        <summary>Emergency freeze<i id="stFreeze"></i></summary>
+        <p id="freezeNote"></p>
+        <button id="freezeOn" class="small">Set up emergency freeze</button>
+        <button id="freezeApply" class="small" hidden>Apply the emergency freeze</button>
+        <button id="freezeUse" class="small">Use a freeze or escape file</button>
+      </details>
+      <details id="recovery" hidden>
+        <summary>Recovery<i id="stRecovery"></i></summary>
+        <p id="recNote"></p>
+        <button id="recOn" class="small">Turn on recovery</button>
+        <button id="recStop" class="small" hidden>Stop this recovery</button>
+        <button id="recFinish" class="small" hidden>Finish the recovery</button>
+      </details>
+      <details id="change" hidden>
+        <summary>Change keys<i id="stChange"></i></summary>
+        <p id="changeNote"></p>
+        <label for="rotset">New signatures</label>
+        <select id="rotset"></select>
+        <p></p>
+        <button id="propose" class="small">Propose new keys</button>
+        <button id="applyRot" class="small" hidden>Apply new keys</button>
+        <button id="cancelRot" class="small" hidden>Cancel the change</button>
+      </details>
+      <details id="keys" hidden>
+        <summary>Backup<i>24 words or file</i></summary>
+        <p>Your keys are stored in this browser without a password, so use this wallet for test XDC only. Losing any one key locks the wallet.</p>
+        <p id="phraseNote" hidden></p>
+        <p>Never send money to the wallet's ECDSA key address, and never sign an EIP-7702 delegation with that key. Only the wallet address holds money.</p>
+        <button id="showWords" class="small" hidden>Show backup words</button>
+        <button id="backup" class="small">Download backup file</button>
+        <button id="forget" class="small">Remove from this browser</button>
+      </details>
+      <details id="test" hidden>
+        <summary>Security test</summary>
+        <p>Sends a real transaction signed with only some of your keys, to show that the chain refuses it.</p>
+        <form id="attack">
+          <label for="stolen">Keys the thief has</label>
+          <select id="stolen"></select>
+          <button class="danger">Try to take 1 XDC</button>
+        </form>
+      </details>
+    </section>
     <input type="file" id="file" accept="application/json" aria-label="Backup file" hidden>
-    <p class="note">Test network only. The wallet contracts have not been audited.</p>
+    <p class="note">Test network. The wallet contracts have not been audited.</p>
   </aside>
 
   <div id="stage">

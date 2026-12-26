@@ -1,6 +1,6 @@
 // Runs the whole wallet on a live chain, using the same code as the page. Refusals that need no
 // transaction are asked of the chain with eth_call.
-// usage: node scripts/check-live.ts CHAIN_ID [http://localhost:PORT] [v3|compact]
+// usage: node scripts/check-live.ts CHAIN_ID [http://localhost:PORT] [v4|v3|compact]
 import { readFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { bytesToHex, concatHex, formatEther, hexToBytes, parseEther, size, sliceHex, type Address, type Hex } from "viem";
@@ -15,7 +15,7 @@ const rpc = new Rpc(`${app}/rpc/${chainId}`);
 const state = ((await (await fetch(`${app}/api/config`)).json()) as ChainState[]).find((c) => c.chainId === chainId);
 if (!state?.kind) throw new Error(`Chain ${chainId}: ${state?.reason ?? "not set up"}`);
 const kind = (process.argv[4] as Kind | undefined) ?? state.kind;
-const art = JSON.parse(readFileSync(`out/${kind === "v3" ? "HybridAccountV3" : "HybridAccountCompact"}.json`, "utf8")) as Artifact;
+const art = JSON.parse(readFileSync(`out/${{ v4: "HybridAccountV4", v3: "HybridAccountV3", compact: "HybridAccountCompact" }[kind]}.json`, "utf8")) as Artifact;
 let pass = 0, total = 0;
 const check = (name: string, ok: boolean): void => { total++; if (ok) pass++; console.log(`[${ok ? "PASS" : "FAIL"}] ${name}`); };
 const post = (path: string, body: unknown, headers = {}): Promise<Response> => fetch(app + path, { method: "POST", headers, body: JSON.stringify(body) });
@@ -40,7 +40,7 @@ for (const set of sets) {
   const pq = (d: Hex): Hex[] => set.map((n, i) => bytesToHex(SCHEMES[n].impl.sign(hexToBytes(d), pairs[i]!.secretKey)));
   const sign = async (d: Hex): Promise<Sigs> => ({ ...(await ecdsa(sk, d)), pq: pq(d) });
   await faucet(feeAddr, "fees");
-  const dep = await rpc.receipt(await rpc.send(fees, chainId, { data: w.deployData(kind === "v3" ? await sign(w.setupDigest()) : undefined) }));
+  const dep = await rpc.receipt(await rpc.send(fees, chainId, { data: w.deployData(kind !== "compact" ? await sign(w.setupDigest()) : undefined) }));
   check(`${label}: wallet created (gas ${BigInt(dep.gasUsed)})`, dep.status === "0x1");
   const account = dep.contractAddress!;
   await faucet(account, "wallet");

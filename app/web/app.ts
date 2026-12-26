@@ -1,10 +1,10 @@
 // Page controller: keys, payments, the attack test, key changes and recovery, and feeding live blocks to the scene.
-import { bytesToHex, formatEther, fromRlp, getAddress, hexToBytes, isAddress, keccak256, parseEther, size, sliceHex, type Address, type Hex } from "viem";
+import { bytesToHex, formatEther, fromRlp, getAddress, hexToBytes, isAddress, keccak256, parseEther, size, sliceHex, toEventSelector, type Address, type Hex } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { Rpc } from "../src/rpc.ts";
 import { SCHEMES, deprecatedIn, type SchemeName } from "../src/schemes.ts";
-import type { ChainState } from "../src/chains.ts";
-import { KIND, MIN_RECOVERY_DELAY, NO_ENTRY_POINT, Wallet, configHash, ecdsa, payGas, type Artifact, type Key, type KeySet, type Kind, type Sigs } from "../src/wallet.ts";
+import { HOME_CHAIN, type ChainState } from "../src/chains.ts";
+import { DEFAULT_CHANNEL, KIND, MIN_RECOVERY_DELAY, UNLIMITED, NO_ENTRY_POINT, Wallet, configHash, createGas, ecdsa, payGas, type Artifact, type Key, type KeySet, type Kind, type Sigs } from "../src/wallet.ts";
 import { ecdsaKey, feesKey, fromWords, newSecret, schemeSeed, toWords } from "../src/backup.ts";
 import { xdcForm } from "../src/address.ts";
 import { ChainScene, type BlockInfo, type Cert } from "./scene.ts";
@@ -24,9 +24,22 @@ interface Saved {
   deployed?: boolean;
   /** Keys proposed by a key change or a recovery, kept until they are applied. */
   next?: { ecdsa: Hex; pq: PQ; generation: number; recovery?: boolean };
+  /** v4: payments on hold, until they are released or undone. Amounts are decimal wei. */
+  held?: { id: string; to: Address; value: string; releaseAt: number }[];
+  /** v4: a looser daily limit that waits to be applied, in decimal wei ("0" removes the limit). */
+  nextCap?: string;
+  /** v4: a freeze set-up that waits to be applied. */
+  nextFreeze?: { verifier: Address; keyHash: Hex; escape: Hex };
+  /** The epoch in which this browser last set the recovery keys. V3 keeps old recovery keys after a key change. */
+  recEpoch?: number;
 }
+/** v4: a proposal can be applied for 14 days once it is ready. */
+const LIFETIME = 14n * 86_400n;
+/** What "Set up emergency freeze" downloads: one file that can only freeze, one that only works on a frozen wallet. */
+interface FreezeFile { freezeFile: 1; chainId: number; account: Address; scheme: SchemeName; seed: Hex }
+interface EscapeFile { escapeFile: 1; chainId: number; account: Address; words: string; schemes: SchemeName[] }
 /** What "Turn on recovery" downloads. Keep it apart from the wallet backup. */
-interface RecoveryKit { recoveryKit: 1; chainId: number; account: Address; words: string; schemes: SchemeName[]; verifiers: Address[] }
+interface RecoveryKit { recoveryKit: 1; chainId: number; account: Address; words: string; schemes: SchemeName[]; verifiers: Address[]; kind?: "v3" | "v4" }
 interface Row { text: string; ok: boolean; note: string; block?: number }
 
 const $ = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
@@ -81,7 +94,7 @@ function parseSaved(text: string): Saved {
   if (s && typeof s === "object") s.kind ??= "v3"; // backups made before there were two kinds
   const keys = (pq: unknown): boolean => Array.isArray(pq) && pq.length > 0
     && (pq as PQ).every((k) => Object.hasOwn(SCHEMES, k.scheme) && hex(k.seed, SCHEMES[k.scheme].seedBytes) && isAddress(k.verifier));
-  const ok = s && typeof s.chainId === "number" && (s.kind === "v3" || s.kind === "compact") && hex(s.ecdsa, 32) && hex(s.fees, 32) && keys(s.pq)
+  const ok = s && typeof s.chainId === "number" && (s.kind === "v4" || s.kind === "v3" || s.kind === "compact") && hex(s.ecdsa, 32) && hex(s.fees, 32) && keys(s.pq)
     && (s.account === undefined || isAddress(s.account)) && (s.secret === undefined || hex(s.secret, 32)) && (s.genesis === undefined || hex(s.genesis, 32))
     && (s.next === undefined || (hex(s.next.ecdsa, 32) && keys(s.next.pq)));
   if (!ok) throw new Error(notOurs);
@@ -97,8 +110,15 @@ function say(text: string, bad = false): void {
 }
 function log(r: Row): void {
   rows = [r, ...rows].slice(0, 20);
-  $("log").hidden = false;
-  $("rows").replaceChildren(...rows.map((x) => {
+  try { localStorage.setItem(`${slot()}-log`, JSON.stringify(rows)); } catch { /* the list is only a convenience */ }
+  renderLog();
+}
+let allRows = false;
+function renderLog(): void {
+  $("log").hidden = !rows.length;
+  $("more").hidden = rows.length <= 3;
+  $("more").textContent = allRows ? "Show less" : `Show all ${rows.length}`;
+  $("rows").replaceChildren(...(allRows ? rows : rows.slice(0, 3)).map((x) => {
     const li = document.createElement("li"), t = document.createElement("span"), n = document.createElement("small");
     t.textContent = x.text;
     if (!x.ok) t.className = "no";
@@ -117,10 +137,11 @@ function log(r: Row): void {
 }
 function setBusy(on: boolean): void {
   busy = on;
-  for (const b of document.querySelectorAll<HTMLButtonElement | HTMLInputElement>("aside button:not(.text), [name=set]")) b.disabled = on;
+  for (const b of document.querySelectorAll<HTMLButtonElement | HTMLInputElement>("aside button:not(.text):not([role=tab]):not(#addr):not(#copy), [name=set]")) b.disabled = on;
 }
 async function guarded(work: () => Promise<void>): Promise<void> {
   if (busy) return;
+  say("");
   setBusy(true);
   try { await work(); } catch (e) { say(message(e), true); } finally {
     setBusy(false);
@@ -134,21 +155,26 @@ function render(): void {
   $("why").textContent = chain.reason;
   $("wallet").hidden = !saved?.account;
   $("keys").hidden = !saved?.account;
-  const admin = !!saved?.account && saved.kind === "v3" && saved.deployed !== false;
+  const admin = !!saved?.account && saved.kind !== "compact" && saved.deployed !== false;
   $("change").hidden = !admin;
   $("recovery").hidden = !admin;
+  const v4 = admin && saved?.kind === "v4";
+  for (const id of ["limit", "freeze", "holdBox"]) $(id).hidden = !v4;
+  $("test").hidden = $("protect").hidden = !saved?.account;
+  renderHeld();
   $("early").hidden = !counterfactual() || !!saved;
   $("showWords").hidden = !saved?.secret;
   $("phraseNote").hidden = !saved?.secret;
   $("phraseNote").textContent = "Your 24 backup words bring back every key and this wallet's address. After a key change done by recovery, keep the backup file as well: the old words no longer find the wallet.";
   $("future").hidden = !saved?.account || saved.deployed !== false;
   if (saved?.account) $("future").textContent = `Your wallet address, before the wallet exists: ${saved.account} (${xdcForm(saved.account)}). You can receive XDC at it now.`;
-  $("make").textContent = saved?.deployed === false ? "Create the wallet at this address" : "Create test wallet";
+  $("make").textContent = saved?.deployed === false ? "Create the wallet at this address" : "Create wallet";
   if (!chain.kind) { scene.setGates([]); return; }
   scene.setGates(["ECDSA", ...(saved?.pq.map((k) => k.scheme) ?? chosen())]);
   if (!saved?.account) return;
   const pq = saved.pq;
   $("addr").textContent = short(saved.account);
+  $("full").textContent = saved.account;
   $<HTMLSelectElement>("stolen").replaceChildren(...pq.map((_, i) => new Option(["ECDSA", ...pq.slice(0, i).map((k) => k.scheme)].join(" and "), String(i))));
 }
 async function refresh(): Promise<void> {
@@ -159,11 +185,13 @@ async function refresh(): Promise<void> {
   await refreshAdmin();
 }
 const ZERO: Hex = `0x${"00".repeat(32)}`;
+/** The short state at the right of a Protection row. */
+function state(id: string, text: string, look: "" | "on" | "bad" = ""): void { $(id).textContent = text; $(id).className = look; }
 /** Pending key change and recovery, read from the wallet. */
 let adminAt = 0;
 async function refreshAdmin(force = false): Promise<void> {
   const s = saved;
-  if (!s?.account || s.kind !== "v3" || s.deployed === false) return;
+  if (!s?.account || s.kind === "compact" || s.deployed === false) return;
   if (!force && Date.now() - adminAt < 15_000) return; // a few calls, not on every block
   adminAt = Date.now();
   const w = await walletOf(s), a = s.account;
@@ -172,13 +200,19 @@ async function refreshAdmin(force = false): Promise<void> {
   const rotAt = rot ? await w.read<bigint>(rpc, a, "pendingReadyAt") : 0n, recAt = rec ? await w.read<bigint>(rpc, a, "recoveryReadyAt") : 0n;
   const mine = !!s.next && !s.next.recovery && pc === configHash(await setOf(s.next.ecdsa, s.next.pq));
   $("applyRot").hidden = !rot || !mine;
-  (($("applyRot") as HTMLButtonElement).disabled) = busy || t < rotAt;
+  const rotLate = rot && s.kind === "v4" && t > rotAt + LIFETIME;
+  (($("applyRot") as HTMLButtonElement).disabled) = busy || t < rotAt || rotLate;
   $("cancelRot").hidden = !rot || !!s.next?.recovery;
   $("propose").hidden = rot;
-  $("changeNote").textContent = rot
+  $("changeNote").textContent = rotLate ? "A key change was not applied in time and has expired. Cancel it, then start again if you still want it." : rot
     ? `A key change is waiting. It can be applied from ${when(rotAt)}.${mine ? "" : " These are not keys this browser proposed: cancel it unless you made it elsewhere."}`
-    : "Replace every key of this wallet. The change waits one hour, and until then your current keys can cancel it. Payments signed before the change stop working after it.";
+    : "Replace every key of this wallet. The change waits one hour, and until then your current keys can cancel it. Payments signed before the change stop working after it."
+      + (s.kind === "v4" ? " Recovery and the escape file are switched off by a key change: set them up again afterwards." : "");
   const ours = !!s.next?.recovery;
+  state("stChange", rot ? "Waiting" : s.pq.map((k) => k.scheme).join(", "), rot ? "on" : "");
+  // A V3 contract keeps its recovery keys when the signing keys change. Say so until they are replaced from here.
+  const oldRec = s.kind === "v3" && rc !== ZERO && (s.epoch ?? 0) > (s.recEpoch ?? 0);
+  state("stRecovery", rec ? (ours ? "Waiting" : "Started by someone") : rc === ZERO ? "Off" : oldRec ? "Check" : "On", (rec && !ours) || oldRec ? "bad" : rec || rc !== ZERO ? "on" : "");
   $("recOn").hidden = rec || ours;
   $("recOn").textContent = rc === ZERO ? "Turn on recovery" : "Replace the recovery keys";
   $("recStop").hidden = !rec || ours;
@@ -188,8 +222,73 @@ async function refreshAdmin(force = false): Promise<void> {
     ? ours ? `Your recovery is waiting. It can be finished from ${when(recAt)}, unless the wallet's current keys stop it.`
       : `Someone started a recovery of this wallet. It takes over from ${when(recAt)}. If that was not you, stop it now, then replace the recovery keys.`
     : rc === ZERO ? "Off. Without recovery, losing one key locks the wallet. With it, a second set of keys can take over after 7 days, and your current keys can stop that."
+      : oldRec ? "This wallet's signing keys were changed, but recovery keys set earlier still work: whoever has them can take the wallet after 7 days. If your old keys may have been stolen, or you did not set these recovery keys, replace them now."
       : "On. Your recovery keys can take over after a 7-day wait that your current keys can stop.";
+  if (s.kind === "v4") await refreshV4(s, w);
   if (rec && !ours) say("Someone started a recovery of this wallet. Open Recovery to stop it.", true);
+}
+
+const xdc = (v: bigint): string => `${Number(formatEther(v)).toLocaleString("en-US", { maximumFractionDigits: 4 })} XDC`;
+let frozen = false;
+/** Daily limit, freeze and held payments, read from the wallet. */
+async function refreshV4(s: Saved, w: Wallet): Promise<void> {
+  const a = s.account!;
+  const [cap, left, waiting, ice, freezeKey, escapeSet, iceNext] = await Promise.all([
+    w.read<bigint>(rpc, a, "capOf", [DEFAULT_CHANNEL]), w.read<bigint>(rpc, a, "available", [0n]),
+    w.read<readonly [Hex, bigint, bigint]>(rpc, a, "pendingCap", [DEFAULT_CHANNEL]), w.read<boolean>(rpc, a, "frozen"), w.read<Hex>(rpc, a, "freezeKeyHash"), w.read<Hex>(rpc, a, "escapeConfig"),
+    w.read<readonly [Hex, bigint, bigint]>(rpc, a, "pendingFreeze"),
+  ]);
+  frozen = ice;
+  const none = cap === 0n || cap === UNLIMITED;
+  const pending = waiting[0] !== ZERO && Number(waiting[2]) === (s.epoch ?? 0), mine = pending && s.nextCap !== undefined && Wallet.capWaiting(BigInt(s.nextCap)) === waiting[0];
+  $("limitNote").textContent = (none ? "No limit is set. With one, a payment above it has to be held for at least an hour, so you have time to undo it."
+    : `This wallet may send ${xdc(cap)} per day. ${xdc(left)} is left now, and it refills all the time, so up to twice the limit can leave within 24 hours. Larger payments must be held for 65 minutes.`)
+    + (pending ? ` A ${mine ? (s.nextCap === "0" ? "removal of the limit" : `new limit of ${xdc(BigInt(s.nextCap!))}`) : "change of the limit made elsewhere"} can be applied from ${when(waiting[1])}.` : " A lower limit works at once. A higher one, or none, waits one hour.");
+  state("stLimit", none ? "Off" : `${xdc(left)} left of ${xdc(cap)}`, none ? "" : "on");
+  // A freeze set-up waits one hour, because an escape set can take the wallet at once.
+  const icing = iceNext[0] !== ZERO && Number(iceNext[2]) === (s.epoch ?? 0) && now() <= iceNext[1] + LIFETIME;
+  const myIce = icing && !!s.nextFreeze && Wallet.freezeWaiting(s.nextFreeze) === iceNext[0];
+  state("stFreeze", ice ? "Frozen" : icing ? "Waiting" : freezeKey === ZERO ? "Off" : "Ready", ice || (icing && !myIce) ? "bad" : icing || freezeKey !== ZERO ? "on" : "");
+  $("limitOff").hidden = none || pending;
+  $("limitApply").hidden = !mine;
+  ($("limitApply") as HTMLButtonElement).disabled = busy || now() < waiting[1];
+  $("freezeOn").hidden = myIce;
+  $("freezeOn").textContent = freezeKey === ZERO && !icing ? "Set up emergency freeze" : "Make new freeze and escape files";
+  $("freezeApply").hidden = !myIce;
+  ($("freezeApply") as HTMLButtonElement).disabled = busy || now() < iceNext[1];
+  const noEscape = freezeKey !== ZERO && escapeSet === ZERO;
+  $("freezeNote").textContent = ice ? `This wallet is frozen: nothing can be sent. ${noEscape ? "It has no working escape file, so change keys and wait an hour. If the freeze file itself was stolen, make new files first and apply them, then change keys." : "Use the escape file to move it to its new keys at once, or change keys and wait an hour."}`
+    : freezeKey === ZERO ? "Off. This makes two files. The freeze file can stop all payments with one signature and can do nothing else. The escape file then moves the frozen wallet to new keys. Keep them in two different places: whoever has both can take the wallet."
+      : noEscape ? "On, but without an escape file: it was used, or the keys were changed. A frozen wallet then leaves that state only by a key change, which waits an hour. Make new files to have both again."
+      : "On. If you think your keys were stolen, open your freeze file here to stop all payments.";
+  if (icing) $("freezeNote").textContent += myIce ? ` New files are waiting: they start to work when you apply them, from ${when(iceNext[1])}.`
+    : ` Someone proposed another freeze set-up, which can be applied from ${when(iceNext[1])}. If that was not you, your keys may be stolen: change keys now.`;
+  if (ice) say("This wallet is frozen. Open Emergency freeze to continue.", true);
+  // Forget held payments that someone else released, or that a key change made void.
+  if (s.held?.length) {
+    const state = await Promise.all(s.held.map((h) => w.read<readonly [Hex, bigint, bigint]>(rpc, a, "scheduled", [BigInt(h.id)])));
+    const keep = s.held.filter((_, i) => state[i]![0] !== ZERO && Number(state[i]![2]) === (s.epoch ?? 0));
+    if (keep.length !== s.held.length && saved === s) { s.held = keep; store(); }
+  }
+  renderHeld();
+}
+function renderHeld(): void {
+  const list = saved?.held ?? [];
+  $("held").hidden = !list.length;
+  $("heldRows").replaceChildren(...list.map((h) => {
+    const li = document.createElement("li"), t = document.createElement("span"), undo = document.createElement("button"), go = document.createElement("button");
+    const due = Number(now()) >= h.releaseAt;
+    t.textContent = `${xdc(BigInt(h.value))} to ${short(h.to)}. ${due ? "Ready to send." : `Can be sent from ${when(BigInt(h.releaseAt))}.`}`;
+    undo.className = go.className = "small";
+    undo.textContent = "Undo";
+    undo.disabled = busy;
+    undo.onclick = () => void guarded(() => undoHeld(h.id));
+    go.textContent = "Send it";
+    go.disabled = busy || !due || frozen;
+    go.onclick = () => void guarded(() => releaseHeld(h.id));
+    li.append(t, undo, go);
+    return li;
+  }));
 }
 
 // ----------------------------------------------------------------- actions
@@ -239,20 +338,20 @@ async function ensureFees(s: Saved, gas: bigint): Promise<void> {
 }
 const gasFor = (s: Saved): bigint => payGas(s.kind, s.pq.map((k) => k.scheme));
 
-/** v3 with a HybridDeployer: keys from new backup words and the address they will have, before anything is sent. */
-async function plan(secret: Uint8Array, schemes: SchemeName[]): Promise<Saved> {
+/** A full wallet with a HybridDeployer: keys from new backup words and the address they will have, before anything is sent. */
+async function plan(secret: Uint8Array, schemes: SchemeName[], kind: Kind = chain.kind!): Promise<Saved> {
   const sx = bytesToHex(secret), keys = await generation({ secret: sx, index: 0 }, schemes, 0);
-  const s: Saved = { chainId, kind: "v3", ...keys, fees: await feesKey(secret, 0), secret: sx, index: 0, generation: 0, epoch: 0, deployed: false, ...(chain.genesis ? { genesis: chain.genesis } : {}) };
+  const s: Saved = { chainId, kind, ...keys, fees: await feesKey(secret, 0), secret: sx, index: 0, generation: 0, epoch: 0, deployed: false, ...(chain.genesis ? { genesis: chain.genesis } : {}) };
   s.account = (await walletOf(s)).futureAddress(chain.deployer!, 0);
   return s;
 }
-const counterfactual = (): boolean => chain.kind === "v3" && !!chain.deployer;
+const counterfactual = (): boolean => (chain.kind === "v3" || chain.kind === "v4") && !!chain.deployer;
 
 /** Creates a planned wallet at its address, through the HybridDeployer. Any money sent there first is kept. */
 async function deployPlanned(s: Saved): Promise<void> {
   const w = await walletOf(s);
   if (w.futureAddress(chain.deployer!, s.index ?? 0) !== s.account) throw new Error("These keys belong to another address. Nothing was sent.");
-  await ensureFees(s, 16_500_000n);
+  await ensureFees(s, createGas(s.kind, s.pq.map((k) => k.scheme)));
   const d = w.setupDigest();
   say("Signing with every key to create the wallet");
   const proof = await signAll(s.ecdsa, s.pq, d);
@@ -277,7 +376,7 @@ async function create(early = false): Promise<void> {
     render();
     say("Adding 25 test XDC");
     await faucet(saved.account!, "wallet");
-    say("Your wallet is ready. Write down your 24 backup words: Keys and backup, Show backup words.");
+    say("Your wallet is ready. Write down your 24 backup words: open Backup, then Show backup words.");
     return;
   }
   saved ??= {
@@ -290,9 +389,9 @@ async function create(early = false): Promise<void> {
   };
   store(); // before anything is sent, so a closed tab cannot lose the keys
   const s = saved, w = await walletOf(s), from = privateKeyToAccount(s.fees).address;
-  await ensureFees(s, s.kind === "v3" ? 16_500_000n : 1_400_000n);
+  await ensureFees(s, createGas(s.kind, s.pq.map((k) => k.scheme)));
   let proof: Sigs | undefined;
-  if (s.kind === "v3") {
+  if (s.kind !== "compact") {
     const d = w.setupDigest();
     proof = { ...(await ecdsa(s.ecdsa, d)), pq: await signPQ(s.pq, d) };
   }
@@ -337,6 +436,7 @@ async function pay(to: Address, value: bigint, stolen?: number): Promise<void> {
     } else pq = await signPQ(s.pq, digest, (i) => flight.signed(i + 1));
     const data = w.payData(p, { ...ec, pq });
     const why = await w.refusal(rpc, privateKeyToAccount(s.fees).address, account, data);
+    if (why?.name === "OverCap" && !attack) throw new Error(`That is more than your daily limit has left (${xdc(await w.read<bigint>(rpc, account, "available", [0n]))}). Choose "Hold 65 minutes" to send it anyway.`);
     if (why && !attack) throw new Error(`The wallet would refuse this payment (${why.name}). Nothing was sent.`);
     say("Sent. Waiting for a block");
     const r = await rpc.receipt(await rpc.send(s.fees, chainId, { to: account, data, ...(attack ? { gas: gasFor(s) } : {}) }));
@@ -353,6 +453,119 @@ async function pay(to: Address, value: bigint, stolen?: number): Promise<void> {
       say(attack ? `Blocked at ${gate}. The chain rejected it in block ${block} and no XDC left the wallet.` : `Refused at ${gate}.`, !attack);
     }
   } catch (e) { flight.abort(); throw e; }
+}
+
+/** v4: signs the payment now, the chain keeps it until `seconds` have passed. Every key can take it back until it is sent. */
+async function hold(to: Address, value: bigint, seconds: number): Promise<void> {
+  const s = saved!;
+  if (s.deployed === false) await deployPlanned(s);
+  const w = await walletOf(s), a = s.account!, p = { to, value }, releaseAt = now() + BigInt(seconds);
+  await ensureFees(s, 2n * gasFor(s));
+  say("Signing with every key");
+  const deadline = now() + 600n, seq = await w.sequence(rpc, a);
+  const sigs = await signAll(s.ecdsa, s.pq, w.authDigest(a, KIND.SCHEDULE, 0n, seq, deadline, Wallet.schedulePayload(p, releaseAt)));
+  const data = w.scheduleData(p, releaseAt, { channel: 0n, deadline, sigs });
+  const why = await w.refusal(rpc, privateKeyToAccount(s.fees).address, a, data);
+  if (why?.name === "OverCap") throw new Error('That is more than your daily limit has left. Choose "Hold 65 minutes" to send it anyway.');
+  if (why) throw new Error(`The wallet would refuse this payment (${why.name}). Nothing was sent.`);
+  const r = await rpc.receipt(await rpc.send(s.fees, chainId, { to: a, data }));
+  const id = r.logs?.find((l) => l.topics[0] === toEventSelector("PaymentScheduled(uint256,uint192,uint256,uint256)"))?.topics[1];
+  if (r.status !== "0x1" || !id) throw new Error("The chain refused to hold the payment.");
+  s.held = [...(s.held ?? []), { id: BigInt(id).toString(), to, value: value.toString(), releaseAt: Number(releaseAt) }];
+  store();
+  log({ text: `${xdc(value)} to ${short(to)} on hold`, ok: true, note: `${num(BigInt(r.gasUsed))} gas`, block: Number(r.blockNumber) });
+  render();
+  say(`On hold. Come back after ${when(releaseAt)} and press Send it, or press Undo before that.`);
+}
+async function undoHeld(id: string): Promise<void> {
+  const s = saved!, w = await walletOf(s), h = s.held!.find((x) => x.id === id)!;
+  say("Signing the undo with every key");
+  await admin(s, w, w.cancelScheduledData(BigInt(id), await adminAuth(w, s, KIND.CANCEL_SCHEDULED, `0x${BigInt(id).toString(16).padStart(64, "0")}`)), `Payment of ${xdc(BigInt(h.value))} undone`);
+  s.held = s.held!.filter((x) => x.id !== id);
+  store();
+  say("The payment was undone. No XDC left the wallet.");
+}
+async function releaseHeld(id: string): Promise<void> {
+  const s = saved!, w = await walletOf(s), h = s.held!.find((x) => x.id === id)!;
+  const flight = scene.launch();
+  try {
+    s.pq.forEach((_, i) => flight.signed(i + 1));
+    flight.signed(0);
+    const block = await admin(s, w, w.releaseData(BigInt(id), { to: h.to, value: BigInt(h.value) }), `Sent ${xdc(BigInt(h.value))} to ${short(h.to)}`);
+    await flight.pass(block);
+    s.held = s.held!.filter((x) => x.id !== id);
+    store();
+    say(`${xdc(BigInt(h.value))} arrived in block ${block}.`);
+  } catch (e) { flight.abort(); throw e; }
+}
+
+async function setLimit(cap: bigint): Promise<void> {
+  const s = saved!, w = await walletOf(s), a = s.account!, was = await w.read<bigint>(rpc, a, "capOf", [DEFAULT_CHANNEL]);
+  const atOnce = cap !== 0n && (was === 0n || cap <= was);
+  if (!atOnce) { s.nextCap = cap.toString(); store(); } // its value is needed to apply it
+  say("Signing the limit with every key");
+  await admin(s, w, w.setCapData(DEFAULT_CHANNEL, cap, await adminAuth(w, s, KIND.SET_CAP, Wallet.capPayload(DEFAULT_CHANNEL, cap))), atOnce ? `Daily limit set to ${xdc(cap)}` : "Limit change started");
+  if (atOnce) { delete s.nextCap; store(); }
+  say(atOnce ? `The daily limit is now ${xdc(cap)}.` : "The change waits one hour. Then open Daily limit and apply it.");
+}
+async function applyLimit(): Promise<void> {
+  const s = saved!, w = await walletOf(s), cap = BigInt(s.nextCap!);
+  await admin(s, w, w.applyCapData(DEFAULT_CHANNEL, cap), cap ? `Daily limit set to ${xdc(cap)}` : "Daily limit removed");
+  delete s.nextCap;
+  store();
+  say(cap ? `The daily limit is now ${xdc(cap)}.` : "The daily limit is removed.");
+}
+
+async function freezeOn(): Promise<void> {
+  const s = saved!, w = await walletOf(s), a = s.account!, secret = newSecret(), schemes = s.pq.map((k) => k.scheme);
+  const scheme: SchemeName = chain.verifiers["SLH-DSA-128s"] ? "SLH-DSA-128s" : schemes[0]!;
+  const seed = bytesToHex(crypto.getRandomValues(new Uint8Array(SCHEMES[scheme].seedBytes)));
+  const key = (await keysOf([{ scheme, seed, verifier: chain.verifiers[scheme]! }]))[0]!;
+  const ek = await generation({ secret: bytesToHex(secret), index: 0 }, schemes, 0), esc = await setOf(ek.ecdsa, ek.pq);
+  // Both files are saved before anything is sent. Neither key is kept in this browser.
+  download(`xdc-quantum-wallet-${chainId}-FREEZE.json`, { freezeFile: 1, chainId, account: a, scheme, seed } satisfies FreezeFile);
+  await new Promise((f) => setTimeout(f, 700)); // some browsers drop the second of two downloads made at once
+  download(`xdc-quantum-wallet-${chainId}-ESCAPE.json`, { escapeFile: 1, chainId, account: a, words: toWords(secret), schemes } satisfies EscapeFile);
+  say("Signing with your keys, the freeze key and the escape keys. This can take a while.");
+  const d = w.freezeSetupDigest(a, key, esc);
+  const keySig = bytesToHex((await ask(scheme, seed, d)).sig!), proof = await signAll(ek.ecdsa, ek.pq, d);
+  await admin(s, w, w.setFreezeData(key, keySig, esc, proof, await adminAuth(w, s, KIND.SET_FREEZE, Wallet.freezePayload(key, esc))), "Emergency freeze proposed");
+  s.nextFreeze = { verifier: key.verifier, keyHash: keccak256(key.publicKey), escape: configHash(esc) };
+  store();
+  say("Almost done: the freeze starts to work after a one-hour wait, when you press Apply here. Move the FREEZE and ESCAPE files off this computer, to two different places.");
+}
+async function freezeApply(): Promise<void> {
+  const s = saved!, w = await walletOf(s);
+  await admin(s, w, w.applyFreezeData(s.nextFreeze!), "Emergency freeze set up");
+  delete s.nextFreeze;
+  store();
+  say("Emergency freeze is on. Files made earlier no longer work.");
+}
+/** Freezes the wallet a freeze file is for. Works in any browser: it needs none of the wallet's own keys. */
+async function useFreeze(f: FreezeFile): Promise<void> {
+  if (f.chainId !== chainId) throw new Error(`That freeze file is for chain ${f.chainId}. This page is on ${chainId}.`);
+  const w = new Wallet("v4", arts.v4, chainId, f.account, []), fees = saved?.fees ?? generatePrivateKey();
+  const digest = w.freezeDigest(f.account, await w.read<bigint>(rpc, f.account, "freezeNonce"));
+  say("Freezing the wallet");
+  const publicKey = (await ask(f.scheme, f.seed)).publicKey!, sig = bytesToHex((await ask(f.scheme, f.seed, digest)).sig!);
+  await admin({ chainId, kind: "v4", ecdsa: fees, fees, pq: [], account: f.account }, w, w.freezeData(publicKey, sig), "Wallet frozen");
+  say(`The wallet ${short(f.account)} is frozen. Nothing can leave it. Use the escape file to move it to new keys.`);
+}
+async function useEscape(f: EscapeFile): Promise<void> {
+  if (f.chainId !== chainId) throw new Error(`That escape file is for chain ${f.chainId}. This page is on ${chainId}.`);
+  const secret = fromWords(f.words), sx = bytesToHex(secret), probe = new Wallet("v4", arts.v4, chainId, f.account, []);
+  if (!(await probe.read<boolean>(rpc, f.account, "frozen"))) throw new Error("The escape file only works on a frozen wallet. Use the freeze file first.");
+  if (saved?.account && saved.account !== f.account) throw new Error("This browser holds another wallet. Download its backup and remove it first.");
+  const keys = await generation({ secret: sx, index: 0 }, f.schemes, 0), esc = await setOf(keys.ecdsa, keys.pq);
+  const w = new Wallet("v4", arts.v4, chainId, esc.owner, esc.keys, NO_ENTRY_POINT, 0n, await probe.read<Hex>(rpc, f.account, "configId"));
+  const s: Saved = { chainId, kind: "v4", ...keys, fees: await feesKey(secret, 0), secret: sx, index: 0, generation: 0, account: f.account, deployed: true, ...(chain.genesis ? { genesis: chain.genesis } : {}) };
+  say("Moving the wallet to its new keys");
+  await admin(s, w, w.escapeData(esc, await signAll(keys.ecdsa, keys.pq, w.rotationProofDigest(f.account, esc))), "Wallet moved to its escape keys");
+  s.epoch = Number(await w.read<bigint>(rpc, f.account, "epoch"));
+  saved = s;
+  store();
+  render();
+  say("The wallet is safe on its new keys, and the old keys no longer work. Download a new backup. Your freeze file still works. The escape file is used up and recovery is off: set both up again.");
 }
 
 // ----------------------------------------------------- key changes and recovery
@@ -390,9 +603,13 @@ async function applyRotation(): Promise<void> {
   await admin(s, w, w.applyRotationData(await setOf(n.ecdsa, n.pq)), "New keys applied");
   Object.assign(s, { ecdsa: n.ecdsa, pq: n.pq, generation: n.generation, epoch: Number(await w.read<bigint>(rpc, s.account!, "epoch")) });
   delete s.next;
+  delete s.nextFreeze;
   store();
   render();
-  say("The new keys are now the wallet's keys. Download a new backup file.");
+  const oldRecovery = s.kind === "v3" && (await w.read<Hex>(rpc, s.account!, "recoveryConfig")) !== ZERO;
+  say(oldRecovery ? "The new keys are now the wallet's keys. Your earlier recovery keys STILL work: if the old keys may have been stolen, open Recovery and replace them. Download a new backup file."
+    : s.kind === "v4" ? "The new keys are now the wallet's keys. Recovery and the escape file are off now: set them up again. Download a new backup file."
+    : "The new keys are now the wallet's keys. Download a new backup file.", oldRecovery);
 }
 async function cancelRotation(): Promise<void> {
   const s = saved!, w = await walletOf(s);
@@ -412,12 +629,14 @@ function download(name: string, body: unknown): void {
 async function recoveryOn(): Promise<void> {
   const s = saved!, w = await walletOf(s), secret = newSecret(), schemes = s.pq.map((k) => k.scheme);
   const keys = await generation({ secret: bytesToHex(secret), index: 0 }, schemes, 0), rec = await setOf(keys.ecdsa, keys.pq);
-  const kit: RecoveryKit = { recoveryKit: 1, chainId, account: s.account!, words: toWords(secret), schemes, verifiers: keys.pq.map((k) => k.verifier) };
+  const kit: RecoveryKit = { recoveryKit: 1, chainId, account: s.account!, words: toWords(secret), schemes, verifiers: keys.pq.map((k) => k.verifier), kind: s.kind as "v3" | "v4" };
   download(`xdc-quantum-wallet-${chainId}-recovery.json`, kit); // before anything is sent: these keys are not stored here
   say("Signing with your keys and with the new recovery keys");
   const a = await adminAuth(w, s, KIND.SET_RECOVERY, Wallet.recoveryPayload(rec, MIN_RECOVERY_DELAY));
   const proof = await signAll(keys.ecdsa, keys.pq, w.recoveryProofDigest(s.account!, rec, MIN_RECOVERY_DELAY));
   await admin(s, w, w.setRecoveryData(rec, MIN_RECOVERY_DELAY, a, proof), "Recovery turned on");
+  s.recEpoch = s.epoch ?? 0;
+  store();
   say(`Recovery is on. Keep the downloaded recovery file away from this browser. Its words: ${kit.words}`);
 }
 async function recoveryStop(): Promise<void> {
@@ -428,16 +647,16 @@ async function recoveryStop(): Promise<void> {
 /** Starts a recovery from a recovery file: new keys from new backup words take over after the wait. */
 async function recoveryStart(kit: RecoveryKit): Promise<void> {
   if (kit.chainId !== chainId) throw new Error(`That recovery file is for chain ${kit.chainId}. This page is on ${chainId}.`);
-  const art = arts.v3, probe = new Wallet("v3", art, chainId, kit.account, []);
+  const kind = kit.kind ?? "v3", art = arts[kind], probe = new Wallet(kind, art, chainId, kit.account, []);
   const [configId, seq] = await Promise.all([probe.read<Hex>(rpc, kit.account, "configId"), probe.read<bigint>(rpc, kit.account, "recoverySequence")]);
   const rs = fromWords(kit.words), rk = await generation({ secret: bytesToHex(rs), index: 0 }, kit.schemes, 0);
   const rec = await setOf(rk.ecdsa, rk.pq);
   const secret = newSecret(), sx = bytesToHex(secret), keys = await generation({ secret: sx, index: 0 }, kit.schemes, 0);
-  const s: Saved = { chainId, kind: "v3", ...keys, fees: await feesKey(secret, 0), secret: sx, index: 0, generation: 0, account: kit.account, deployed: true,
+  const s: Saved = { chainId, kind, ...keys, fees: await feesKey(secret, 0), secret: sx, index: 0, generation: 0, account: kit.account, deployed: true,
     next: { ...keys, generation: 0, recovery: true }, ...(chain.genesis ? { genesis: chain.genesis } : {}) };
   saved = s;
   store();
-  const w = new Wallet("v3", art, chainId, rec.owner, rec.keys, NO_ENTRY_POINT, 0n, configId), next = await setOf(keys.ecdsa, keys.pq);
+  const w = new Wallet(kind, art, chainId, rec.owner, rec.keys, NO_ENTRY_POINT, 0n, configId), next = await setOf(keys.ecdsa, keys.pq);
   const deadline = now() + 900n;
   say("Signing with the recovery keys and with your new keys");
   const approval = await signAll(rk.ecdsa, rk.pq, w.authDigest(kit.account, KIND.RECOVER, 0n, seq, deadline, configHash(next)));
@@ -459,7 +678,12 @@ async function recoveryFinish(): Promise<void> {
 /** Restores from the 24 words: the first wallet (index 0) of the chosen signatures, as created or after key changes. */
 async function restoreWords(words: string): Promise<void> {
   if (!counterfactual()) throw new Error("This chain has no wallet address that comes from backup words. Restore from the backup file.");
-  const secret = fromWords(words), s = await plan(secret, chosen()), code = await rpc.call<Hex>("eth_getCode", [s.account!, "latest"]);
+  const secret = fromWords(words);
+  let s = await plan(secret, chosen()), code = await rpc.call<Hex>("eth_getCode", [s.account!, "latest"]);
+  if (code === "0x" && s.kind === "v4") { // the words may belong to a wallet made before V4, which has another address
+    const old = await plan(secret, chosen(), "v3"), its = await rpc.call<Hex>("eth_getCode", [old.account!, "latest"]);
+    if (its !== "0x" || (await rpc.balance(old.account!)) > 0n) { s = old; code = its; }
+  }
   if (code !== "0x") {
     s.deployed = true;
     const w = await walletOf(s), epoch = Number(await w.read<bigint>(rpc, s.account!, "epoch")), owner = await w.read<Address>(rpc, s.account!, "owner");
@@ -575,7 +799,19 @@ $("cancelRot").onclick = () => void guarded(cancelRotation);
 $("recOn").onclick = () => void guarded(recoveryOn);
 $("recStop").onclick = () => void guarded(recoveryStop);
 $("recFinish").onclick = () => void guarded(recoveryFinish);
-$("restore").onclick = () => $("file").click();
+$("restore").onclick = $("freezeUse").onclick = () => $("file").click();
+$("limitForm").onsubmit = (e) => {
+  e.preventDefault();
+  void guarded(async () => {
+    const text = $<HTMLInputElement>("limitXdc").value.trim();
+    if (!/^\d{1,15}(\.\d{1,18})?$/.test(text) || parseEther(text) === 0n) throw new Error("Enter a limit above zero, such as 100.");
+    await setLimit(parseEther(text));
+  });
+};
+$("limitOff").onclick = () => void guarded(() => setLimit(0n));
+$("limitApply").onclick = () => void guarded(applyLimit);
+$("freezeOn").onclick = () => void guarded(freezeOn);
+$("freezeApply").onclick = () => void guarded(freezeApply);
 $("shut").onclick = () => { $("card").hidden = true; };
 for (const r of document.querySelectorAll<HTMLInputElement>("[name=set]")) {
   r.onchange = () => {
@@ -591,7 +827,17 @@ $("top").onclick = () => void guarded(async () => {
   log({ text: "Received 25 XDC", ok: true, note: "From the test faucet", block: r.block });
   say("25 test XDC added.");
 });
-$("addr").onclick = async () => { // the clipboard is missing on plain http, so fall back to showing it
+const tab = (receive: boolean): void => {
+  $("send").hidden = receive;
+  $("receive").hidden = !receive;
+  $("tabSend").setAttribute("aria-selected", String(!receive));
+  $("tabReceive").setAttribute("aria-selected", String(receive));
+};
+$("more").onclick = () => { allRows = !allRows; renderLog(); };
+$("tabSend").onclick = () => tab(false);
+$("tabReceive").onclick = () => tab(true);
+$("max").onclick = () => { $<HTMLInputElement>("amount").value = formatEther(balance); };
+$("addr").onclick = $("copy").onclick = async () => { // the clipboard is missing on plain http, so fall back to showing it
   try { await navigator.clipboard.writeText(saved!.account!); say("Address copied."); } catch { say(saved!.account!); }
 };
 $("chain").onchange = () => { location.hash = $<HTMLSelectElement>("chain").value; };
@@ -604,7 +850,8 @@ $("send").onsubmit = (e) => {
     if (!/^\d+(\.\d{1,18})?$/.test(text) || parseEther(text) === 0n) throw new Error("Enter an amount above zero, such as 1.5.");
     await refresh();
     if (parseEther(text) > balance) throw new Error(`The wallet holds ${formatEther(balance)} XDC, which is less than that.`);
-    await pay(getAddress(to), parseEther(text));
+    const wait = saved!.kind === "v4" ? Number($<HTMLSelectElement>("hold").value) : 0;
+    if (wait) await hold(getAddress(to), parseEther(text), wait); else await pay(getAddress(to), parseEther(text));
   });
 };
 $("attack").onsubmit = (e) => {
@@ -626,7 +873,8 @@ $("forget").onclick = () => {
   saved = undefined;
   store();
   rows = [];
-  $("log").hidden = true;
+  try { localStorage.removeItem(`${slot()}-log`); } catch { /* nothing was kept */ }
+  renderLog();
   render();
   say("Wallet removed from this browser.");
 };
@@ -637,6 +885,9 @@ $<HTMLInputElement>("file").onchange = (e) => {
     const text = await f.text().finally(() => { input.value = ""; });
     const kit = ((): RecoveryKit | null => { try { const k = JSON.parse(text) as RecoveryKit; return k?.recoveryKit === 1 && isAddress(k.account) ? k : null; } catch { return null; } })();
     if (kit) return recoveryStart(kit);
+    const em = ((): Partial<FreezeFile & EscapeFile> | null => { try { return JSON.parse(text) as Partial<FreezeFile & EscapeFile>; } catch { return null; } })();
+    if (em?.freezeFile === 1 && em.account && isAddress(em.account)) return useFreeze(em as FreezeFile);
+    if (em?.escapeFile === 1 && em.account && isAddress(em.account)) return useEscape(em as EscapeFile);
     const s = parseSaved(text);
     if (s.chainId !== chainId) throw new Error(`That backup is for chain ${s.chainId}. This page is on ${chainId}.`);
     saved = s;
@@ -657,7 +908,7 @@ async function start(): Promise<void> {
   await document.fonts.load('700 40px "Hanken Grotesk Variable"').catch(() => undefined);
   const all = (await (await fetch("/api/config")).json()) as ChainState[];
   const wanted = location.hash.slice(1);
-  chain = all.find((c) => c.chainId === Number(wanted)) ?? all.find((c) => c.chainId === 20220) ?? all[0]!;
+  chain = all.find((c) => c.chainId === Number(wanted)) ?? all.find((c) => c.chainId === HOME_CHAIN && c.kind) ?? all.find((c) => c.kind) ?? all[0]!;
   chainId = chain.chainId;
   rpc = new Rpc(`/rpc/${chainId}`);
   const offline = (c: ChainState): boolean => c.reason.includes("no public RPC");
@@ -669,6 +920,8 @@ async function start(): Promise<void> {
   try {
     const t = localStorage.getItem(slot());
     if (t) saved = parseSaved(t);
+    if (saved) rows = JSON.parse(localStorage.getItem(`${slot()}-log`) ?? "[]") as Row[];
+    renderLog();
   } catch { say("The saved wallet could not be read. Restore it from a backup file.", true); }
   if (chain.kind && !chain.verifiers["ML-DSA-65"]) { // no native check here: offer the signatures a contract can check
     const sets: [string, SchemeName, string][] = [["Strongest", "Falcon-1024", "The larger key, with about twice the network fee."], ["Cheapest", "Falcon-512", "The smaller key and the lower network fee."]];
@@ -699,7 +952,7 @@ async function start(): Promise<void> {
     const old = deprecatedIn(saved.pq.map((k) => k.scheme), chain.deprecated as Partial<Record<SchemeName, string>> | undefined);
     if (old.length) {
       say(`${old.map((o) => `${o.scheme} is no longer advised (${o.note})`).join(". ")}. Change your keys: open Change keys.`, true);
-      if (saved.kind === "v3") ($("change") as HTMLDetailsElement).open = true;
+      if (saved.kind !== "compact") ($("change") as HTMLDetailsElement).open = true;
     }
   }
   await refresh();

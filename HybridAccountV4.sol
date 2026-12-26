@@ -12,9 +12,11 @@ import {Signer, Sigs, HybridAuth, BadSignerSet} from "./HybridAuth.sol";
 ///
 /// UNAUDITED, TESTNET ONLY.
 ///
-///  1. Spending caps. A cap per 24 hours, per channel or as a default that all channels
-///     without their own cap SHARE (so spreading payments over channels does not multiply it).
-///     The allowance refills continuously (a rolling window, no midnight reset to exploit).
+///  1. Spending caps. A default cap that EVERY payment is charged to, whatever its channel, and
+///     optional extra caps per channel. A channel cap never adds to the default one. The
+///     allowance starts full and refills continuously at `cap` per 24 hours, so a full
+///     allowance plus one day of refill, up to TWICE the cap, can leave within 24 hours.
+///     ERC-4337 gas prepayments count too.
 ///     Only value the wallet actually sends counts, never an amount someone declares. A call
 ///     that carries data (a token transfer, an approval, any contract call) cannot be valued,
 ///     so on a capped channel it is not allowed immediately: it goes through schedule().
@@ -36,10 +38,15 @@ import {Signer, Sigs, HybridAuth, BadSignerSet} from "./HybridAuth.sol";
 ///  4. Recovery modules (GuardianRecovery k-of-n, InheritanceRecovery). An enabled module may
 ///     PROPOSE a recovery; it still waits at least MIN_RECOVERY_DELAY and the current set can
 ///     cancel it, exactly like the recovery set's own proposal. `lastActive` records the last
-///     action the full set authorised, for inheritance.
+///     action the full set authorised, for inheritance: it voids a pending inheritance claim.
+///  5. Every proposal (rotation, recovery, looser cap, freeze set-up) expires PROPOSAL_LIFETIME
+///     after it is ready.
 ///
 /// Every change of the signer set (rotation, recovery, escape) replaces the ECDSA owner
-/// with the rest of the set and voids everything the old set signed.
+/// with the rest of the set and voids everything the old set signed or set up for later
+/// takeovers: the recovery set, the recovery modules and the escape set are OFF until the new
+/// set turns them on again. Caps and the freeze key stay (a freeze key alone can take nothing,
+/// and the current set can replace it, also while frozen).
 contract HybridAccountV4 {
     bytes32 private constant DOMAIN = sha256("XDC-HybridAccount-v4");
     bytes32 private constant SETUP_DOMAIN = sha256("XDC-HybridAccount-v4-setup");
@@ -62,9 +69,12 @@ contract HybridAccountV4 {
     uint8 public constant KIND_SET_MODULE = 15;
 
     uint256 public constant MIN_RECOVERY_DELAY = 7 days;
+    uint256 public constant MIN_ROTATION_DELAY = 1 hours;
+    uint256 public constant MAX_ROTATION_DELAY = 30 days;
+    uint256 public constant PROPOSAL_LIFETIME = 14 days; // from the moment a proposal is ready
     uint256 public constant MAX_RETURNDATA = 1024;
-    uint192 public constant DEFAULT_CHANNEL = type(uint192).max; // cap shared by channels without their own
-    uint192 public constant USEROP_CHANNEL = type(uint192).max - 1; // ERC-4337 operations spend here
+    uint192 public constant DEFAULT_CHANNEL = type(uint192).max; // its cap holds for all channels together
+    uint192 public constant USEROP_CHANNEL = type(uint192).max - 1; // ERC-4337 operations and their gas
     uint256 public constant UNLIMITED = type(uint256).max;
     uint256 public constant MAX_CAP = type(uint128).max;
     bytes4 private constant ERC1271_MAGIC = 0x1626ba7e;
@@ -117,9 +127,10 @@ contract HybridAccountV4 {
     uint64 public recoverySequence;
     bytes32 public pendingRecovery;
     uint256 public recoveryReadyAt;
-    mapping(address => bool) public recoveryModules;
+    uint256 private _claimedAt; // when an inheritance claim was proposed, 0 for any other recovery
+    mapping(uint64 => mapping(address => bool)) private _modules; // per epoch: a new set starts with none
 
-    mapping(uint192 => uint256) public capOf; // per 24 h; 0 = the default's; UNLIMITED = none
+    mapping(uint192 => uint256) public capOf; // per 24 h; 0 or UNLIMITED = none of its own
     mapping(uint192 => Bucket) public buckets;
     mapping(uint192 => Pending) public pendingCap; // what = sha256(abi.encode(cap))
 
@@ -161,6 +172,8 @@ contract HybridAccountV4 {
     error EmptyBatch();
     error NoSuchRotation();
     error RotationNotReady();
+    error BadRotationDelay();
+    error ProposalExpired();
     error NotEntryPoint();
     error BadEntryPoint();
     error RecoveryDelayTooShort();
@@ -184,6 +197,7 @@ contract HybridAccountV4 {
     constructor(address owner_, Signer[] memory signers_, uint256 delay, address entryPoint_,
                 Sigs memory proof) {
         if (entryPoint_ != address(0) && entryPoint_.code.length == 0) revert BadEntryPoint();
+        if (delay < MIN_ROTATION_DELAY || delay > MAX_ROTATION_DELAY) revert BadRotationDelay();
         HybridAuth.checkSet(owner_, signers_);
         if (proof.v == 0) proof = abi.decode(IProofSource(msg.sender).setupProof(), (Sigs));
         HybridAuth.verifyAll(owner_, signers_, setupDigest(owner_, signers_, delay, entryPoint_), proof);
@@ -246,33 +260,47 @@ contract HybridAccountV4 {
         if (frozen) revert IsFrozen();
     }
 
-    // -------------------------------------------------------------- spend caps
-    /// The cap that applies to `channel` and the bucket it spends from.
-    function capFor(uint192 channel) public view returns (uint256 cap, uint192 bucket) {
-        cap = capOf[channel];
-        if (cap != 0) return (cap, channel);
-        cap = capOf[DEFAULT_CHANNEL];
-        return (cap == 0 ? UNLIMITED : cap, DEFAULT_CHANNEL);
+    function _notExpired(uint256 readyAt) private view {
+        if (block.timestamp > readyAt + PROPOSAL_LIFETIME) revert ProposalExpired();
     }
 
-    /// What `channel` may still send now without waiting. UNLIMITED when there is no cap.
-    function available(uint192 channel) public view returns (uint256) {
-        (uint256 cap, uint192 key) = capFor(channel);
-        if (cap == UNLIMITED) return UNLIMITED;
+    function recoveryModules(address module) public view returns (bool) {
+        return _modules[epoch][module];
+    }
+
+    // -------------------------------------------------------------- spend caps
+    /// What `channel` may still send now without waiting: the smaller of its own allowance and
+    /// the default one. UNLIMITED when there is no cap.
+    function available(uint192 channel) public view returns (uint256 left) {
+        left = _left(DEFAULT_CHANNEL);
+        if (channel != DEFAULT_CHANNEL) {
+            uint256 own = _left(channel);
+            if (own < left) left = own;
+        }
+    }
+
+    function _left(uint192 key) private view returns (uint256) {
+        uint256 cap = capOf[key];
+        if (cap == 0 || cap == UNLIMITED) return UNLIMITED;
         Bucket memory b = buckets[key];
         if (b.at == 0) return cap;
         uint256 left = uint256(b.left) + (block.timestamp - b.at) * cap / 1 days;
         return left > cap ? cap : left;
     }
 
-    /// Takes `total` from the allowance. Calls with data cannot be valued: on a capped
-    /// channel they must be scheduled.
+    function _charge(uint192 key, uint256 total) private {
+        uint256 left = _left(key);
+        if (left != UNLIMITED) buckets[key] = Bucket(uint128(left - total), uint64(block.timestamp));
+    }
+
+    /// Takes `total` from the default allowance AND the channel's own. Calls with data cannot
+    /// be valued: on a capped channel they must be scheduled.
     function _spend(uint192 channel, uint256 total, bool hasData) private {
-        (uint256 cap, uint192 key) = capFor(channel);
-        if (cap == UNLIMITED) return;
         uint256 left = available(channel);
+        if (left == UNLIMITED) return;
         if (hasData || total > left) revert OverCap();
-        buckets[key] = Bucket(uint128(left - total), uint64(block.timestamp));
+        _charge(DEFAULT_CHANNEL, total);
+        if (channel != DEFAULT_CHANNEL) _charge(channel, total);
     }
 
     function _spendAll(uint192 channel, Call[] calldata cs) private {
@@ -285,14 +313,17 @@ contract HybridAccountV4 {
         _spend(channel, total, hasData);
     }
 
-    /// `cap` per 24 hours: 0 = use the default (for DEFAULT_CHANNEL: no cap), UNLIMITED = none.
-    /// Tighter than the cap in force: immediate. Anything else: waits rotationDelay, then applyCap.
+    /// `cap` refills per 24 hours; 0 or UNLIMITED = no cap of its own. A channel cap comes on top
+    /// of the default cap and never replaces it. Not above the cap in force (the channel's own,
+    /// or else the default): immediate. Anything else: waits rotationDelay, then applyCap.
     function setCap(uint192 channel, uint256 cap, Auth calldata a) external {
         _enter();
         _notFrozen();
         if (cap > MAX_CAP && cap != UNLIMITED) revert BadCap();
         _authorise(KIND_SET_CAP, a, sha256(abi.encode(channel, cap)));
-        (uint256 now_,) = capFor(channel);
+        uint256 now_ = capOf[channel];
+        if (now_ == 0) now_ = capOf[DEFAULT_CHANNEL];
+        if (now_ == 0) now_ = UNLIMITED;
         if (cap != 0 && cap <= now_) {
             _applyCap(channel, cap);
         } else {
@@ -309,6 +340,7 @@ contract HybridAccountV4 {
         Pending memory p = pendingCap[channel];
         if (p.what == bytes32(0) || p.what != sha256(abi.encode(cap)) || p.epoch != epoch) revert NoSuchChange();
         if (block.timestamp < p.readyAt) revert NotReady();
+        _notExpired(p.readyAt);
         _applyCap(channel, cap);
         _leave();
     }
@@ -417,6 +449,7 @@ contract HybridAccountV4 {
         _enter();
         if (pendingConfig == bytes32(0) || configHash(newOwner, next) != pendingConfig) revert NoSuchRotation();
         if (block.timestamp < pendingReadyAt) revert RotationNotReady();
+        _notExpired(pendingReadyAt);
         _setConfig(epoch + 1, newOwner, next);
         _leave();
     }
@@ -430,6 +463,7 @@ contract HybridAccountV4 {
     function setRecovery(address recOwner, Signer[] calldata recSet, uint256 delay, Auth calldata a,
                          Sigs calldata proof) external {
         _enter();
+        _notFrozen();
         bytes32 config;
         if (recOwner != address(0) || recSet.length != 0) {
             config = configHash(recOwner, recSet);
@@ -456,34 +490,41 @@ contract HybridAccountV4 {
         bytes32 h = configHash(newOwner, next);
         HybridAuth.verifyAll(recOwner, recSet, digest(KIND_RECOVER, 0, recoverySequence, deadline, h), approval);
         ++recoverySequence;
-        _proposeRecovery(newOwner, next, proof, recoveryDelay);
+        _proposeRecovery(newOwner, next, proof, recoveryDelay, false);
         _leave();
     }
 
     /// An enabled module (GuardianRecovery, InheritanceRecovery) proposes a recovery. It waits
     /// at least MIN_RECOVERY_DELAY and the current set can cancel it, like any other.
-    function proposeRecoveryFromModule(address newOwner, Signer[] calldata next, Sigs calldata proof) external {
+    /// `ifInactive`: any later action of the current set voids it (inheritance).
+    function proposeRecoveryFromModule(address newOwner, Signer[] calldata next, Sigs calldata proof, bool ifInactive)
+        external
+    {
         _enter();
-        if (!recoveryModules[msg.sender]) revert NotRecoveryModule();
-        _proposeRecovery(newOwner, next, proof, recoveryDelay > MIN_RECOVERY_DELAY ? recoveryDelay : MIN_RECOVERY_DELAY);
+        if (!recoveryModules(msg.sender)) revert NotRecoveryModule();
+        _proposeRecovery(newOwner, next, proof,
+                         recoveryDelay > MIN_RECOVERY_DELAY ? recoveryDelay : MIN_RECOVERY_DELAY, ifInactive);
         _leave();
     }
 
     function setRecoveryModule(address module, bool enabled, Auth calldata a) external {
         _enter();
+        _notFrozen();
         if (enabled && module.code.length == 0) revert NotRecoveryModule();
         _authorise(KIND_SET_MODULE, a, sha256(abi.encode(module, enabled)));
-        recoveryModules[module] = enabled;
+        _modules[epoch][module] = enabled;
         emit RecoveryModuleSet(module, enabled);
         _leave();
     }
 
-    function _proposeRecovery(address newOwner, Signer[] calldata next, Sigs calldata proof, uint256 delay) private {
+    function _proposeRecovery(address newOwner, Signer[] calldata next, Sigs calldata proof, uint256 delay,
+                              bool ifInactive) private {
         HybridAuth.checkSet(newOwner, next);
         HybridAuth.verifyAll(newOwner, next, rotationProofDigest(newOwner, next), proof);
         bytes32 h = configHash(newOwner, next);
         pendingRecovery = h;
         recoveryReadyAt = block.timestamp + delay;
+        _claimedAt = ifInactive ? block.timestamp : 0;
         emit RecoveryProposed(h, recoveryReadyAt, msg.sender);
     }
 
@@ -500,7 +541,9 @@ contract HybridAccountV4 {
     function applyRecovery(address newOwner, Signer[] calldata next) external {
         _enter();
         if (pendingRecovery == bytes32(0) || configHash(newOwner, next) != pendingRecovery) revert NoSuchRecovery();
+        if (_claimedAt != 0 && lastActive >= _claimedAt) revert NoSuchRecovery(); // the owner is back
         if (block.timestamp < recoveryReadyAt) revert RecoveryNotReady();
+        _notExpired(recoveryReadyAt);
         _setConfig(epoch + 1, newOwner, next);
         _leave();
     }
@@ -508,6 +551,7 @@ contract HybridAccountV4 {
     function _dropRecovery() private {
         delete pendingRecovery;
         delete recoveryReadyAt;
+        delete _claimedAt;
     }
 
     // ------------------------------------------------------------- freeze key
@@ -518,62 +562,54 @@ contract HybridAccountV4 {
     }
 
     /// What the freeze key and the escape set sign to prove they work before they are set.
-    function freezeSetupDigest(address verifier, bytes32 keyHash, bytes32 escape) public view returns (bytes32) {
-        return sha256(abi.encode(SETUP_DOMAIN, block.chainid, address(this), configId, verifier, keyHash, escape,
+    function freezeSetupDigest(address verifier, bytes32 keyHash, bytes32 escapeHash) public view returns (bytes32) {
+        return sha256(abi.encode(SETUP_DOMAIN, block.chainid, address(this), configId, verifier, keyHash, escapeHash,
                                  KIND_SET_FREEZE));
     }
 
     /// Sets the freeze key and the escape set, or (all zero) removes them. Signed by the
     /// current set over sha256(abi.encode(verifier, keyHash, escape)). Proofs: `freezeSig`
     /// by the freeze key and `escapeProof` by the escape set, over freezeSetupDigest.
-    /// Setting one where there is none is immediate; changing or removing one waits the
-    /// rotation delay (applyFreeze), so the freeze key can still act on a stolen set.
+    /// Always waits the rotation delay (applyFreeze), also the first time: an escape set can
+    /// take the wallet at once, so setting one is as strong as a rotation. Allowed while
+    /// frozen, so that a leaked freeze key can be replaced or removed.
     function setFreeze(IPQVerifier verifier, bytes calldata freezeKey, bytes calldata freezeSig,
                        address escOwner, Signer[] calldata escSet, Sigs calldata escapeProof, Auth calldata a)
         external
     {
         _enter();
-        _notFrozen();
         bytes32 keyHash;
-        bytes32 escape;
+        bytes32 escapeHash;
         if (address(verifier) != address(0)) {
             keyHash = keccak256(freezeKey);
-            escape = configHash(escOwner, escSet);
+            escapeHash = configHash(escOwner, escSet);
             HybridAuth.checkSet(escOwner, escSet);
-            bytes32 d = freezeSetupDigest(address(verifier), keyHash, escape);
+            bytes32 d = freezeSetupDigest(address(verifier), keyHash, escapeHash);
             if (!verifier.verify(freezeKey, d, freezeSig)) revert FreezeAuthFailed();
             HybridAuth.verifyAll(escOwner, escSet, d, escapeProof);
         }
-        bytes32 what = sha256(abi.encode(verifier, keyHash, escape));
+        bytes32 what = sha256(abi.encode(verifier, keyHash, escapeHash));
         _authorise(KIND_SET_FREEZE, a, what);
-        if (freezeKeyHash == bytes32(0) && keyHash != bytes32(0)) {
-            _applyFreeze(verifier, keyHash, escape);
-        } else {
-            uint64 at = uint64(block.timestamp + rotationDelay);
-            pendingFreeze = Pending(what, at, epoch);
-            emit FreezeProposed(what, at);
-        }
+        uint64 at = uint64(block.timestamp + rotationDelay);
+        pendingFreeze = Pending(what, at, epoch);
+        emit FreezeProposed(what, at);
         _leave();
     }
 
-    function applyFreeze(IPQVerifier verifier, bytes32 keyHash, bytes32 escape) external {
+    function applyFreeze(IPQVerifier verifier, bytes32 keyHash, bytes32 escapeHash) external {
         _enter();
-        _notFrozen();
         Pending memory p = pendingFreeze;
-        if (p.what == bytes32(0) || p.what != sha256(abi.encode(verifier, keyHash, escape)) || p.epoch != epoch) {
+        if (p.what == bytes32(0) || p.what != sha256(abi.encode(verifier, keyHash, escapeHash)) || p.epoch != epoch) {
             revert NoSuchChange();
         }
         if (block.timestamp < p.readyAt) revert NotReady();
-        _applyFreeze(verifier, keyHash, escape);
-        _leave();
-    }
-
-    function _applyFreeze(IPQVerifier verifier, bytes32 keyHash, bytes32 escape) private {
+        _notExpired(p.readyAt);
         delete pendingFreeze;
         freezeVerifier = verifier;
         freezeKeyHash = keyHash;
-        escapeConfig = escape;
-        emit FreezeSet(address(verifier), keyHash, escape);
+        escapeConfig = escapeHash;
+        emit FreezeSet(address(verifier), keyHash, escapeHash);
+        _leave();
     }
 
     /// One signature of the freeze key freezes the wallet. Nothing else.
@@ -598,17 +634,20 @@ contract HybridAccountV4 {
         if (h != escapeConfig) revert NotEscapeSet();
         HybridAuth.checkSet(newOwner, next);
         HybridAuth.verifyAll(newOwner, next, rotationProofDigest(newOwner, next), proof);
-        delete escapeConfig;
         _setConfig(epoch + 1, newOwner, next);
         emit Escaped(h);
         _leave();
     }
 
-    /// Ends a freeze and voids everything waiting: every change of the set goes through here.
+    /// Every change of the set goes through here. Ends a freeze, voids everything waiting and
+    /// every way in that the old set may have prepared (modules are kept per epoch).
     function _setConfig(uint64 epoch_, address owner_, Signer[] memory set) private {
         delete pendingConfig;
         delete pendingReadyAt;
         _dropRecovery();
+        delete recoveryConfig;
+        delete recoveryDelay;
+        delete escapeConfig;
         frozen = false;
         epoch = epoch_;
         owner = owner_;
@@ -654,6 +693,9 @@ contract HybridAccountV4 {
             catch { failed = 1; }
         }
         if (missingAccountFunds != 0) {
+            // Gas is money that leaves the wallet: it counts against the caps.
+            if (missingAccountFunds > available(USEROP_CHANNEL)) return 1;
+            _spend(USEROP_CHANNEL, missingAccountFunds, false);
             (bool paid,) = msg.sender.call{value: missingAccountFunds}("");
             paid;
         }

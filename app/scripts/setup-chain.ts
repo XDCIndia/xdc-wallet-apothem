@@ -5,7 +5,7 @@
 // page tells users with saved wallets.
 // Safe to repeat. usage: node scripts/setup-chain.ts all | CHAIN_ID [RPC_URL]
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { concatHex, encodeAbiParameters, parseEther, formatEther, toHex, type Address, type Hex } from "viem";
+import { concatHex, encodeAbiParameters, parseEther, formatEther, size, toHex, type Address, type Hex } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { CHAINS, type ChainInfo, type ChainState } from "../src/chains.ts";
 import { Rpc } from "../src/rpc.ts";
@@ -14,7 +14,7 @@ import type { Artifact } from "../src/wallet.ts";
 
 // The public Hardhat test key that the xOne devnets fund at genesis. Not a secret, never use it for real money.
 const DEV_KEY: Hex = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
-const V3_GAS = 22_000_000n, COMPACT_GAS = 1_400_000n; // V3 creation measured 19.4M gas on 5051/5056/5057 (2026-12-22), plus 12%
+const V4_GAS = 38_000_000n, V3_GAS = 22_000_000n, COMPACT_GAS = 1_400_000n; // V3 creation measured 19.4M gas on 5051/5056/5057 (2026-12-22), plus 12%
 
 /**
  * The block from which the chain refuses classical ECDSA transactions (xOne post-quantum Stage 3/4), or null.
@@ -36,10 +36,13 @@ async function feeAllowed(rpc: Rpc, chainId: number, gas: bigint): Promise<boole
   throw new Error(`Unexpected answer to the fee test: ${r.error?.message ?? "accepted"}`);
 }
 
-/** Falcon signatures whose wallet can be created inside one transaction (2^24 gas). Code storage is far dearer on some chains. */
+/** Falcon signatures whose wallet can be created inside one block. Code storage is far dearer on some chains. */
 async function falconFits(rpc: Rpc, from: Address): Promise<string[]> {
-  const code = BigInt(await rpc.call<Hex>("eth_estimateGas", [{ from, data: "0x612d186000f3" }])); // creates 11,544 bytes, the size of V3 (app build)
-  return ([["Falcon-512", 3_500_000n], ["Falcon-1024", 6_600_000n]] as const).filter(([, check]) => code + check < 1n << 24n).map(([n]) => n);
+  const v4 = JSON.parse(readFileSync("out/HybridAccountV4.json", "utf8")) as { deployedBytecode: Hex };
+  const bytes = toHex(size(v4.deployedBytecode), { size: 2 }).slice(2);
+  const code = BigInt(await rpc.call<Hex>("eth_estimateGas", [{ from, data: `0x61${bytes}6000f3` }])); // creates as many bytes as V4 has
+  const limit = BigInt((await rpc.call<{ gasLimit: Hex }>("eth_getBlockByNumber", ["latest", false])).gasLimit);
+  return ([["Falcon-512", 3_500_000n], ["Falcon-1024", 6_600_000n]] as const).filter(([, check]) => code + check < (limit * 4n) / 5n).map(([n]) => n);
 }
 
 /** The canonical ERC-4337 v0.7 EntryPoint address (deployed through the deterministic deployment proxy). */
@@ -84,7 +87,8 @@ async function setup(c: ChainInfo): Promise<ChainState> {
   const native = !!state.verifiers["ML-DSA-65"];
   const frozen = await ecdsaFrozenSince(rpc);
   if (frozen !== null) return { ...state, reason: `Since block ${frozen} this chain refuses classical (ECDSA) transactions (post-quantum Stage 3/4). Creating a wallet and paying its fee still need one, so the wallet cannot run here yet.` };
-  if (await feeAllowed(rpc, c.id, V3_GAS)) state.kind = "v3";
+  if (await feeAllowed(rpc, c.id, V4_GAS)) state.kind = "v4";
+  else if (await feeAllowed(rpc, c.id, V3_GAS)) state.kind = "v3";
   else if (!native) return { ...state, reason: "This chain has no built-in check for post-quantum signatures, and its fee limit is too low to check them in a contract." };
   else if (await feeAllowed(rpc, c.id, COMPACT_GAS)) state.kind = "compact";
   else return { ...state, reason: "This chain's fee limit is too low to create a wallet." };
@@ -102,7 +106,7 @@ async function setup(c: ChainInfo): Promise<ChainState> {
     if ((await rpc.receipt(h)).status !== "0x1") throw new Error("Funding the faucet failed");
   }
 
-  if (state.kind === "v3") {
+  if (state.kind !== "compact") {
     const old = reset ? undefined : before;
     const load = (n: string): Artifact => JSON.parse(readFileSync(`out/${n}.json`, "utf8")) as Artifact;
     for (const name of native ? Object.keys(state.verifiers) : await falconFits(rpc, faucet)) {

@@ -1,6 +1,6 @@
 #!/bin/bash
 # Installs and (re)starts the app as a macOS background service: it starts at login and restarts
-# after a crash. It also starts our local test chain 20220 if that is not running.
+# after a crash. It does not start any chain: a local chain such as 20236 must already be running.
 # usage: ./start.sh            this machine only
 #        LAN=1 ./start.sh      everyone on the local network; APP_HOSTS=a,b adds host names it answers to
 set -e
