@@ -246,7 +246,9 @@ export class Wallet {
 
   /** Why the contract would refuse this call right now, or null if it would accept it. */
   async refusal(rpc: Rpc, from: Address, account: Address, data: Hex): Promise<Refusal | null> {
-    const res = await rpc.raw("eth_call", [{ from, to: account, data, gas: "0xe4e1c0" }, "latest"]);
+    // Setting up a freeze checks three signature sets: with Falcon-1024 that is more than 15M gas.
+    const gas = this.kind === "v4" ? "0x2625a00" : "0xe4e1c0"; // 40M, 15M
+    const res = await rpc.raw("eth_call", [{ from, to: account, data, gas }, "latest"]);
     if (!res.error) return null;
     const blob = JSON.stringify(res.error).match(/0x[0-9a-fA-F]{8,}/)?.[0] as Hex | undefined;
     if (!blob) throw new Error(res.error.message);

@@ -24,6 +24,7 @@
     "@types/node": "^26.6.12",
     "@types/three": "0.180.0",
     "esbuild": "^0.28.2",
+    "qrcode-generator": "^2.0.4",
     "solc": "0.8.30",
     "three": "0.180.0",
     "typescript": "^5.9.3"

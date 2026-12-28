@@ -9,145 +9,220 @@
 <link rel="stylesheet" href="styles.css">
 </head>
 <body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-send" viewBox="0 0 24 24"><path d="M7 17 17 7M9 7h8v8"/></symbol>
+  <symbol id="i-receive" viewBox="0 0 24 24"><path d="M17 7 7 17M15 17H7V9"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-attack" viewBox="0 0 24 24"><path d="M12 3 5 6v5.5c0 4.3 2.9 7.6 7 9.500 4.100-1.900 7-5.200 7-9.500V6l-7-3Z"/><path d="m9.500 9.500 5 5m0-5-5 5"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3 5 6v5.500c0 4.300 2.900 7.600 7 9.500 4.100-1.900 7-5.200 7-9.500V6l-7-3Z"/><path d="m9 12 2.200 2.200L15.200 10"/></symbol>
+  <symbol id="i-back" viewBox="0 0 24 24"><path d="M19 12H5m6-6-6 6 6 6"/></symbol>
+  <symbol id="i-down" viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></symbol>
+  <symbol id="i-next" viewBox="0 0 24 24"><path d="m10 7 5 5-5 5"/></symbol>
+  <symbol id="i-menu" viewBox="0 0 24 24"><path d="M5 7h14M5 12h14M5 17h14"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="10" height="10" rx="2"/><path d="M15 9V7a2 2 0 0 0-2-2H7a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h2"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="m6 12.500 4 4 8-9"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="m7 7 10 10M17 7 7 17"/></symbol>
+  <symbol id="i-gauge" viewBox="0 0 24 24"><path d="M5.600 18a8.500 8.500 0 1 1 12.800 0M12 13l3.500-4"/></symbol>
+  <symbol id="i-freeze" viewBox="0 0 24 24"><path d="M12 3v18M4.200 7.500l15.600 9M19.800 7.500l-15.600 9M9.500 4.500 12 7l2.500-2.500M9.500 19.500 12 17l2.500 2.500"/></symbol>
+  <symbol id="i-recover" viewBox="0 0 24 24"><path d="M4.500 12a7.500 7.500 0 1 0 2.400-5.500L4.500 8.700M4.500 4.500v4.200h4.200"/></symbol>
+  <symbol id="i-key" viewBox="0 0 24 24"><circle cx="8" cy="15" r="4"/><path d="m11 12 8-8m-4 4 3 3"/></symbol>
+  <symbol id="i-save" viewBox="0 0 24 24"><path d="M12 4v11m-4.500-4.500L12 15l4.500-4.500M5 19.500h14"/></symbol>
+  <symbol id="i-file" viewBox="0 0 24 24"><path d="M7 3.500h6.500L18 8v12.500H7zM13.500 3.500V8H18"/></symbol>
+  <symbol id="i-remove" viewBox="0 0 24 24"><path d="M5 7h14M10 7V4.500h4V7M7 7l1 12.500h8L17 7"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 7.500V12l3 2"/></symbol>
+  <symbol id="i-chain" viewBox="0 0 24 24"><path d="m12 3.500 7.500 4.200v8.600L12 20.500l-7.500-4.200V7.700zM4.500 7.700 12 12l7.500-4.300M12 12v8.500"/></symbol>
+</svg>
 <main>
   <aside>
-    <header>
-      <h1>XDC Wallet</h1>
-      <select id="chain" aria-label="Network"></select>
-      <p id="net">Connecting to the chain</p>
+    <header id="bar">
+      <button id="back" class="icon" data-nav aria-label="Back" hidden><svg><use href="#i-back"/></svg></button>
+      <button id="addr" data-nav title="Copy the wallet address" hidden>
+        <span id="face"></span>
+        <span><b>Quantum wallet</b><small><span id="addrText"></span><svg><use href="#i-copy"/></svg></small></span>
+      </button>
+      <h1 id="title" tabindex="-1">XDC Wallet</h1>
+      <button id="chain" aria-haspopup="dialog"><i id="dot"></i><span id="chainName">Network</span><svg><use href="#i-down"/></svg></button>
+      <button id="menu" class="icon" data-nav aria-label="Menu" aria-haspopup="dialog" hidden><svg><use href="#i-menu"/></svg></button>
     </header>
 
-    <section id="watch" hidden>
-      <h2>View only</h2>
-      <p id="why"></p>
-    </section>
+    <div id="body">
+      <section id="v-watch" hidden>
+        <h2 class="big">View only</h2>
+        <p id="why" class="lead"></p>
+        <button id="otherChain" class="main" data-nav>Choose another network</button>
+      </section>
 
-    <section id="create" hidden>
-      <h2 class="big">Create your wallet</h2>
-      <p class="lead">Every payment is signed twice or more: with a normal key and with post-quantum keys. A thief needs all of them.</p>
-      <fieldset>
-        <legend>Signatures</legend>
-        <label class="pick"><input type="radio" name="set" value="ML-DSA-65,SLH-DSA-128s" checked><span><b>Strongest</b>ECDSA, ML-DSA-65 and SLH-DSA-128s. Signing can take several seconds.</span></label>
-        <label class="pick"><input type="radio" name="set" value="ML-DSA-65"><span><b>Fastest</b>ECDSA and ML-DSA-65. Signing is near instant.</span></label>
-      </fieldset>
-      <p id="future" hidden></p>
-      <button id="make" class="main">Create wallet</button>
-      <button id="early" class="quiet" hidden>Get my address first</button>
-      <div class="have">
-        <p>Already have a wallet?</p>
-        <button id="byWords" class="text">Use 24 words</button>
-        <button id="restore" class="text">Open a backup file</button>
-      </div>
-      <form id="words" hidden>
-        <label for="phrase">Your 24 backup words, in order</label>
-        <input id="phrase" autocomplete="off" spellcheck="false">
-        <button class="small">Restore</button>
-      </form>
-    </section>
-
-    <section id="wallet" hidden>
-      <div class="purse">
-        <p class="cap">Balance</p>
-        <p id="balance">0 XDC</p>
-        <button id="addr" title="Copy the wallet address"></button>
-      </div>
-      <div class="tabs" role="tablist">
-        <button id="tabSend" role="tab" aria-selected="true" aria-controls="send">Send</button>
-        <button id="tabReceive" role="tab" aria-selected="false" aria-controls="receive">Receive</button>
-      </div>
-      <form id="send" role="tabpanel" aria-labelledby="tabSend" novalidate>
-        <label for="to">To</label>
-        <input id="to" autocomplete="off" spellcheck="false" placeholder="0x or xdc address">
-        <label for="amount">Amount</label>
-        <div class="unit"><input id="amount" inputmode="decimal" autocomplete="off" placeholder="0"><span>XDC</span><button type="button" id="max" class="text">Max</button></div>
-        <div id="holdBox" hidden>
-          <label for="hold">When</label>
-          <select id="hold">
-            <option value="0">Send now</option>
-            <option value="600">Hold 10 minutes, I can undo it</option>
-            <option value="3900">Hold 65 minutes, I can undo it</option>
-          </select>
+      <section id="v-create" hidden>
+        <h2 class="big">Create your wallet</h2>
+        <p class="lead">Every payment is signed twice or more: with a normal key and with post-quantum keys. A thief needs all of them.</p>
+        <fieldset>
+          <legend>Signatures</legend>
+          <label class="pick"><input type="radio" name="set" value="ML-DSA-65,SLH-DSA-128s" checked><span><b>Strongest</b>ECDSA, ML-DSA-65 and SLH-DSA-128s. Signing can take several seconds.</span></label>
+          <label class="pick"><input type="radio" name="set" value="ML-DSA-65"><span><b>Fastest</b>ECDSA and ML-DSA-65. Signing is near instant.</span></label>
+        </fieldset>
+        <div class="stack">
+          <button id="make" class="main">Create a new wallet</button>
+          <button id="haveOne" class="quiet" data-nav>I have an existing wallet</button>
+          <button id="early" class="text" hidden>Get my address first, create later</button>
         </div>
-        <button class="main">Send</button>
-      </form>
-      <div id="receive" role="tabpanel" aria-labelledby="tabReceive" hidden>
-        <p class="cap">Your address</p>
-        <p id="full"></p>
-        <button id="copy" class="main">Copy address</button>
-        <button id="top" class="quiet">Get 25 test XDC</button>
-      </div>
-    </section>
+      </section>
 
-    <p id="status" role="status"></p>
+      <section id="v-import" hidden>
+        <form id="words">
+          <label for="phrase">Your 24 backup words, in order</label>
+          <textarea id="phrase" rows="5" autocomplete="off" autocapitalize="none" spellcheck="false"></textarea>
+          <label for="wordset">Signatures this wallet was made with</label>
+          <select id="wordset"></select>
+          <button class="main">Restore wallet</button>
+        </form>
+        <button id="restore" class="quiet">Open a backup file</button>
+      </section>
 
-    <section id="held" hidden>
-      <h2>On hold</h2>
-      <ol id="heldRows"></ol>
-    </section>
+      <section id="v-home" hidden>
+        <div class="purse">
+          <p id="balance" aria-label="Balance">… XDC</p>
+          <p class="cap">Test XDC, no real value</p>
+        </div>
+        <div class="tiles">
+          <button id="goSend" data-nav><svg><use href="#i-send"/></svg>Send</button>
+          <button id="goReceive" data-nav><svg><use href="#i-receive"/></svg>Receive</button>
+          <button id="top"><svg><use href="#i-plus"/></svg>Get XDC</button>
+          <button id="goTest" data-nav><svg><use href="#i-attack"/></svg>Try attack</button>
+        </div>
+        <div id="unborn" class="card" hidden>
+          <b>This address is ready to receive XDC</b>
+          <p>The wallet itself is created with your first payment, or now.</p>
+          <button id="makeNow" class="small">Create it now</button>
+        </div>
+        <div id="unsafe" hidden><button id="goBackup" class="row" data-nav><span class="disc"><svg><use href="#i-save"/></svg></span><span><b>Back up your wallet</b><small>Its keys exist only in this browser</small></span><svg><use href="#i-next"/></svg></button></div>
+        <div class="tabs" role="tablist" aria-label="Wallet">
+          <button id="tabTokens" role="tab" aria-selected="true" aria-controls="p-tokens">Tokens</button>
+          <button id="tabActivity" role="tab" aria-selected="false" aria-controls="p-activity" tabindex="-1">Activity<i id="count" hidden></i></button>
+          <button id="tabSecurity" role="tab" aria-selected="false" aria-controls="p-security" tabindex="-1">Security<i id="alarm" hidden>!</i></button>
+        </div>
+        <div id="p-tokens" role="tabpanel" aria-labelledby="tabTokens">
+          <div class="row"><span class="disc coin">XDC</span><span><b>XDC</b><small id="onChain"></small></span><span class="end"><b id="tokenXdc">…</b><small>Available</small></span></div>
+          <div class="row"><span class="disc"><svg><use href="#i-gauge"/></svg></span><span><b>Network fees</b><small>Kept apart, topped up for you</small></span><span class="end"><b id="tokenFee">…</b><small>XDC</small></span></div>
+        </div>
+        <div id="p-activity" role="tabpanel" aria-labelledby="tabActivity" hidden>
+          <section id="held" hidden>
+            <h2>On hold</h2>
+            <ol id="heldRows"></ol>
+          </section>
+          <p id="nothing" class="empty">Payments and security changes made here will show up in this list.</p>
+          <ol id="rows"></ol>
+          <button id="more" class="text" data-nav hidden></button>
+        </div>
+        <div id="p-security" role="tabpanel" aria-labelledby="tabSecurity" hidden>
+          <button id="limit" class="row" data-go="limit" data-nav hidden><span class="disc"><svg><use href="#i-gauge"/></svg></span><span><b>Daily limit</b><small id="stLimit">Checking</small></span><svg><use href="#i-next"/></svg></button>
+          <button id="freeze" class="row" data-go="freeze" data-nav hidden><span class="disc"><svg><use href="#i-freeze"/></svg></span><span><b>Emergency freeze</b><small id="stFreeze">Checking</small></span><svg><use href="#i-next"/></svg></button>
+          <button id="recovery" class="row" data-go="recovery" data-nav hidden><span class="disc"><svg><use href="#i-recover"/></svg></span><span><b>Recovery</b><small id="stRecovery">Checking</small></span><svg><use href="#i-next"/></svg></button>
+          <button id="change" class="row" data-go="change" data-nav hidden><span class="disc"><svg><use href="#i-key"/></svg></span><span><b>Change keys</b><small id="stChange">Checking</small></span><svg><use href="#i-next"/></svg></button>
+          <button class="row" data-go="backup" data-nav><span class="disc"><svg><use href="#i-save"/></svg></span><span><b>Backup</b><small id="stBackup"></small></span><svg><use href="#i-next"/></svg></button>
+        </div>
+      </section>
 
-    <section id="log" hidden>
-      <h2>Activity</h2>
-      <ol id="rows"></ol>
-      <button id="more" class="text" hidden></button>
-    </section>
+      <section id="v-send" hidden>
+        <form id="send" novalidate>
+          <label for="to">To</label>
+          <input id="to" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="0x or xdc address">
+          <div id="recent" hidden></div>
+          <label for="amount">Amount</label>
+          <div class="sum">
+            <div><input id="amount" inputmode="decimal" autocomplete="off" placeholder="0"><span>XDC</span></div>
+            <p id="have"></p>
+          </div>
+          <div class="chips">
+            <button type="button" data-part="25" data-nav>25%</button><button type="button" data-part="50" data-nav>50%</button><button type="button" data-part="75" data-nav>75%</button><button type="button" id="max" data-part="100" data-nav>Max</button>
+          </div>
+          <div id="holdBox" hidden>
+            <label for="hold">When</label>
+            <select id="hold">
+              <option value="0">Send now</option>
+              <option value="600">Hold 10 minutes, I can undo it</option>
+              <option value="3900">Hold 65 minutes, I can undo it</option>
+            </select>
+          </div>
+          <p id="sendError" class="error" role="alert" hidden></p>
+          <button class="main">Continue</button>
+        </form>
+      </section>
 
-    <section id="protect" hidden>
-      <h2>Protection</h2>
-      <details id="limit" hidden>
-        <summary>Daily limit<i id="stLimit"></i></summary>
-        <p id="limitNote"></p>
+      <section id="v-confirm" hidden>
+        <p id="cfAmount"></p>
+        <dl id="cfList" class="card"></dl>
+        <div class="pair"><button id="cfNo" class="quiet" data-nav>Cancel</button><button id="cfYes" class="main">Confirm</button></div>
+      </section>
+
+      <section id="v-receive" hidden>
+        <div id="qr" role="img" aria-label="QR code of your wallet address"></div>
+        <button id="copy" class="row" data-nav><span><b>0x address</b><small id="full"></small></span><svg><use href="#i-copy"/></svg></button>
+        <button id="copyXdc" class="row" data-nav><span><b>xdc address</b><small id="fullXdc"></small></span><svg><use href="#i-copy"/></svg></button>
+        <p class="hint">Both are the same wallet. Only send test XDC from <span id="recvChain"></span> here.</p>
+      </section>
+
+      <section id="v-limit" hidden>
+        <p id="limitNote" class="lead"></p>
         <form id="limitForm" novalidate>
           <label for="limitXdc">Daily limit</label>
-          <div class="unit"><input id="limitXdc" inputmode="decimal" autocomplete="off" value="100"><span>XDC</span><button class="small">Set limit</button></div>
+          <div class="unit"><input id="limitXdc" inputmode="decimal" autocomplete="off" value="100"><span>XDC</span></div>
+          <button class="main">Set limit</button>
         </form>
-        <button id="limitOff" class="small" hidden>Remove the limit</button>
-        <button id="limitApply" class="small" hidden>Apply the new limit</button>
-      </details>
-      <details id="freeze" hidden>
-        <summary>Emergency freeze<i id="stFreeze"></i></summary>
-        <p id="freezeNote"></p>
-        <button id="freezeOn" class="small">Set up emergency freeze</button>
-        <button id="freezeApply" class="small" hidden>Apply the emergency freeze</button>
-        <button id="freezeUse" class="small">Use a freeze or escape file</button>
-      </details>
-      <details id="recovery" hidden>
-        <summary>Recovery<i id="stRecovery"></i></summary>
-        <p id="recNote"></p>
-        <button id="recOn" class="small">Turn on recovery</button>
-        <button id="recStop" class="small" hidden>Stop this recovery</button>
-        <button id="recFinish" class="small" hidden>Finish the recovery</button>
-      </details>
-      <details id="change" hidden>
-        <summary>Change keys<i id="stChange"></i></summary>
-        <p id="changeNote"></p>
-        <label for="rotset">New signatures</label>
-        <select id="rotset"></select>
-        <p></p>
-        <button id="propose" class="small">Propose new keys</button>
-        <button id="applyRot" class="small" hidden>Apply new keys</button>
-        <button id="cancelRot" class="small" hidden>Cancel the change</button>
-      </details>
-      <details id="keys" hidden>
-        <summary>Backup<i>24 words or file</i></summary>
-        <p>Your keys are stored in this browser without a password, so use this wallet for test XDC only. Losing any one key locks the wallet.</p>
-        <p id="phraseNote" hidden></p>
-        <p>Never send money to the wallet's ECDSA key address, and never sign an EIP-7702 delegation with that key. Only the wallet address holds money.</p>
-        <button id="showWords" class="small" hidden>Show backup words</button>
-        <button id="backup" class="small">Download backup file</button>
-        <button id="forget" class="small">Remove from this browser</button>
-      </details>
-      <details id="test" hidden>
-        <summary>Security test</summary>
-        <p>Sends a real transaction signed with only some of your keys, to show that the chain refuses it.</p>
+        <button id="limitApply" class="main" hidden>Apply the new limit</button>
+        <button id="limitOff" class="quiet" hidden>Remove the limit</button>
+      </section>
+
+      <section id="v-freeze" hidden>
+        <p id="freezeNote" class="lead"></p>
+        <button id="freezeApply" class="main" hidden>Apply the emergency freeze</button>
+        <button id="freezeOn" class="main">Set up emergency freeze</button>
+        <button id="freezeUse" class="quiet">Use a freeze or escape file</button>
+      </section>
+
+      <section id="v-recovery" hidden>
+        <p id="recNote" class="lead"></p>
+        <button id="recFinish" class="main" hidden>Finish the recovery</button>
+        <button id="recStop" class="main" hidden>Stop this recovery</button>
+        <button id="recOn" class="main">Turn on recovery</button>
+      </section>
+
+      <section id="v-change" hidden>
+        <p id="changeNote" class="lead"></p>
+        <div id="rotBox"><label for="rotset">New signatures</label><select id="rotset"></select></div>
+        <button id="applyRot" class="main" hidden>Apply new keys</button>
+        <button id="propose" class="main">Propose new keys</button>
+        <button id="cancelRot" class="quiet" hidden>Cancel the change</button>
+      </section>
+
+      <section id="v-backup" hidden>
+        <p class="lead">Your keys are stored in this browser without a password, so use this wallet for test XDC only. Losing any one key locks the wallet.</p>
+        <button id="showWords" class="row" data-go="words" data-nav hidden><span class="disc"><svg><use href="#i-key"/></svg></span><span><b>24 backup words</b><small>Write them down and keep them offline</small></span><svg><use href="#i-next"/></svg></button>
+        <button id="backup" class="row" data-nav><span class="disc"><svg><use href="#i-file"/></svg></span><span><b>Backup file</b><small>Download every key in one file</small></span><svg><use href="#i-save"/></svg></button>
+        <p id="phraseNote" class="hint" hidden></p>
+        <p class="hint">Never send money to the wallet's ECDSA key address, and never sign an EIP-7702 delegation with that key. Only the wallet address holds money.</p>
+      </section>
+
+      <section id="v-words" hidden>
+        <p class="lead">Anyone with these words can take this wallet. Make sure nobody is looking at your screen.</p>
+        <div id="wordBox"><ol id="wordList"></ol><button id="reveal" data-nav>Tap to reveal</button></div>
+        <button id="wordsDone" class="main" data-nav disabled>I wrote them down</button>
+      </section>
+
+      <section id="v-test" hidden>
+        <p class="lead">Play the thief. This sends a real transaction signed with only some of your keys, and the chain refuses it. Watch where it stops in the 3D view.</p>
         <form id="attack">
           <label for="stolen">Keys the thief has</label>
           <select id="stolen"></select>
           <button class="danger">Try to take 1 XDC</button>
         </form>
-      </details>
-    </section>
+      </section>
+
+    </div>
+
+    <footer id="foot"><p id="net">Connecting to the chain</p><p>Test network. The wallet contracts have not been audited.</p></footer>
+    <div id="toast" hidden><i class="spin"></i><p id="status" role="status"></p><button id="hush" class="icon" data-nav aria-label="Dismiss"><svg><use href="#i-close"/></svg></button></div>
+    <dialog id="sheet" aria-labelledby="sheetT"><header><h2 id="sheetT"></h2><button id="sheetX" class="icon" data-nav aria-label="Close"><svg><use href="#i-close"/></svg></button></header><div id="sheetB"></div></dialog>
     <input type="file" id="file" accept="application/json" aria-label="Backup file" hidden>
-    <p class="note">Test network. The wallet contracts have not been audited.</p>
   </aside>
 
   <div id="stage">
